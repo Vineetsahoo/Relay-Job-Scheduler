@@ -6,10 +6,17 @@ export interface PageParams {
   page: number;
 }
 
+/** Parses a query string integer with a fallback and clamps to [min, max]. */
+function parseQueryInt(raw: unknown, fallback: number, min: number, max: number): number {
+  const parsed = parseInt(String(raw ?? fallback), 10);
+  const value = Number.isNaN(parsed) ? fallback : parsed;
+  return Math.min(max, Math.max(min, value));
+}
+
 /** Reads ?page=&limit= from the query string with sane bounds. */
 export function getPageParams(req: Request): PageParams {
-  const page = Math.max(1, parseInt(String(req.query.page ?? '1'), 10) || 1);
-  const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit ?? '20'), 10) || 20));
+  const page = parseQueryInt(req.query.page, 1, 1, Infinity);
+  const limit = parseQueryInt(req.query.limit, 20, 1, 100);
   return { page, limit, offset: (page - 1) * limit };
 }
 

@@ -5,6 +5,7 @@ import parser from 'cron-parser';
 import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertQueueAccess } from './queues';
+import { getPageParams, paginatedResponse } from '../utils/pagination';
 
 const router = Router();
 
@@ -26,6 +27,48 @@ async function getQueueDefaults(queueId: string): Promise<{ maxAttempts: number 
     if (policy) return { maxAttempts: policy.max_attempts as number };
   }
   return { maxAttempts: 5 };
+}
+
+/** Resolves when a job should run based on run_at / delay_seconds fields. */
+function resolveRunAt(runAt?: string, delaySeconds?: number): Date {
+  if (runAt) return new Date(runAt);
+  if (delaySeconds) return new Date(Date.now() + delaySeconds * 1000);
+  return new Date();
+}
+
+/** Builds a new job document ready for insertion. */
+function buildJobDoc(
+  queueId: string,
+  type: string,
+  payload: Record<string, any>,
+  priority: number,
+  idempotencyKey: string | undefined,
+  runAt: Date,
+  maxAttempts: number
+) {
+  const now = new Date();
+  return {
+    id: uuidv4(),
+    queue_id: queueId,
+    scheduled_job_id: null,
+    batch_id: null,
+    idempotency_key: idempotencyKey ?? null,
+    type,
+    payload,
+    priority,
+    status: runAt.getTime() > Date.now() ? 'scheduled' : 'queued',
+    run_at: runAt,
+    attempt_count: 0,
+    max_attempts: maxAttempts,
+    claimed_by: null,
+    claimed_at: null,
+    started_at: null,
+    completed_at: null,
+    result: null,
+    error: null,
+    created_at: now,
+    updated_at: now,
+  };
 }
 
 const baseJobFields = {
@@ -64,36 +107,9 @@ router.post(
       }
     }
 
-    let runAt = new Date();
-    if (body.run_at) runAt = new Date(body.run_at);
-    else if (body.delay_seconds) runAt = new Date(Date.now() + body.delay_seconds * 1000);
-
+    const runAt = resolveRunAt(body.run_at, body.delay_seconds);
     const { maxAttempts } = await getQueueDefaults(body.queue_id);
-    const status = runAt.getTime() > Date.now() ? 'scheduled' : 'queued';
-    const now = new Date();
-
-    const job = {
-      id: uuidv4(),
-      queue_id: body.queue_id,
-      scheduled_job_id: null,
-      batch_id: null,
-      idempotency_key: body.idempotency_key ?? null,
-      type: body.type,
-      payload: body.payload,
-      priority: body.priority,
-      status,
-      run_at: runAt,
-      attempt_count: 0,
-      max_attempts: maxAttempts,
-      claimed_by: null,
-      claimed_at: null,
-      started_at: null,
-      completed_at: null,
-      result: null,
-      error: null,
-      created_at: now,
-      updated_at: now,
-    };
+    const job = buildJobDoc(body.queue_id, body.type, body.payload, body.priority, body.idempotency_key, runAt, maxAttempts);
 
     await db.collection('jobs').insertOne(job);
     const { _id, ...data } = job as any;
@@ -258,9 +274,7 @@ router.get(
     await assertQueueAccess(req.user!.id, queueId);
 
     const status = req.query.status as string | undefined;
-    const page = Math.max(1, parseInt(String(req.query.page ?? '1'), 10) || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit ?? '20'), 10) || 20));
-    const skip = (page - 1) * limit;
+    const { page, limit, offset: skip } = getPageParams(req);
 
     const db = getDb();
     const filter: Record<string, any> = { queue_id: queueId };
@@ -271,10 +285,7 @@ router.get(
       db.collection('jobs').find(filter).sort({ created_at: -1 }).skip(skip).limit(limit).toArray(),
     ]);
 
-    res.json({
-      data: docs.map(({ _id, ...d }) => d),
-      pagination: { page, limit, total, total_pages: Math.ceil(total / limit) },
-    });
+    res.json(paginatedResponse(docs.map(({ _id, ...d }) => d), total, { page, limit, offset: skip }));
   })
 );
 

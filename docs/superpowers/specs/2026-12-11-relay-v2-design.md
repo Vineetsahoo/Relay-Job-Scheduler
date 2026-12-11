@@ -484,3 +484,109 @@ inside a single `findOneAndUpdate` with an aggregation-pipeline update.
 - `http_request` keeps its old behaviour and is deprecated, not aliased.
 - At-least-once delivery, not exactly-once, is the stated guarantee.
 - SSE live updates are the first item to cut if time runs short.
+
+## 10. Addendum: incident and security review (2026-12-11, after approval)
+
+Two independent reviews were run after the owner approved the design: an
+incident-scenario review and a security review. Each item below is now a
+requirement, and it overrides any earlier text it conflicts with.
+
+### 10.1 Reliability
+- **R1. Slot reservations live as long as the job.** `queue_slot_reservations` is keyed by
+  `job_id` (unique), created at reservation time (with a provisional id, then
+  re-keyed when the claim succeeds) and deleted only *after* the
+  `running_count` decrement. The reaper repairs two cases:
+  - reservations whose job is no longer `running`: decrement once and delete
+  - reservations from dead workers with no job attached
+  A `relay_slot_drift` gauge reports `running_count − actual`. The chaos
+  run must end with every queue at `running_count == 0`.
+- **R2. Upgrade order.** Stop all v1 workers, run `migrate`, then start the
+  v2 workers. `migrate` writes `meta.schema_version = 2`, and v2 workers
+  refuse to start without it. `migrate` also backfills `lease_expires_at = now`
+  on `running` jobs, so they are reaped straight away.
+- **R3. Shutdown versus Docker SIGKILL.** Compose sets `stop_grace_period: 40s`.
+  Lease releases at shutdown increment `release_count`. After 3 releases, the
+  next release counts as a failed attempt.
+- **R4. Large responses.** Response bodies are read as a stream and reading
+  stops at 4KB. A test uses a receiver that sends an endless body.
+- **R5. Token bucket.** A token is taken only *after* a job is successfully
+  claimed, inside the same reserve-then-claim sequence. If the job claim comes
+  back empty, the token is returned. Test: with a 10/s limit, an empty queue
+  is polled for 10s, then the first 10 jobs start immediately.
+- **R6. Lease renewal errors.** A renewal aborts the handler **only** when
+  `matchedCount === 0` (the worker has been fenced out). A thrown error is
+  treated as transient and logged, and the worker keeps going. Test: pause
+  Mongo for 3s during a run.
+- **R7. One clock.** Every lease and `run_at` comparison in claim, renewal and
+  reaper queries uses the database clock (`$expr` with `$$NOW`), never the
+  worker's `new Date()`.
+- **R8. Batch idempotency.** Batch creation uses `insertMany({ ordered: false })`.
+  `writeErrors` with code 11000 are returned as rows marked `deduplicated`.
+- **R9. Cron edge cases.**
+  - The cron expression and timezone are validated on create and patch.
+  - A template that throws is skipped and counted in `relay_template_errors`.
+  - The stuck-template metric fires when `next_run_at < now − 2 ticks`.
+  - DST unit tests cover `America/New_York`.
+  - Changing `queue_id` is rejected; delete the template and create a new one.
+- **R10. Idle polling.** Before reserving a slot, a worker checks cheaply
+  that the queue has a runnable job (`findOne`, projecting only `_id`). A
+  `relay_claim_attempts_total` / `relay_claims_total` metric pair is added.
+- Further metrics: `relay_lease_renewal_errors{kind=fenced|transient}` and
+  `relay_release_total`.
+- Runbooks go in `docs/runbooks.md`: the upgrade, slot drift, and a poison
+  job crashing workers.
+
+### 10.2 Security
+- **S1. No secret leaves in a project response.** Every project response
+  uses an explicit allowlist of fields. A test asserts that
+  `signing_secret`, `api_key_hash` and `api_key` never appear in any `/api`
+  response.
+- **S2. The SSRF guard stays on in compose.** Docker Compose keeps the guard
+  enabled and sets `RELAY_ALLOWED_HOSTS=echo-receiver`. Turning the guard off
+  entirely is possible only through `docker-compose.dev.yml`.
+- **S3. Complete SSRF guard.** The guard classifies IP-literal hosts before
+  connecting, using `ipaddr.js`. It blocks:
+  - `0.0.0.0/8`, `::` and `::1`
+  - `fc00::/7` and `fe80::/10`
+  - IPv4-mapped IPv6 addresses
+  - `64:ff9b::/96`
+  - multicast and reserved ranges
+
+  The deprecated `http_request` uses the same agent.
+- **S4. Role checks on credentials.** Creating, rotating or deleting an API
+  key or signing secret requires an org role of `owner` or `admin`.
+- **S5. `/v1` tenant scoping.** Every id is resolved through its queue to
+  `project_id === key.project_id`, and a mismatch returns **404**. Queue
+  names are resolved by `{ project_id, name }`, which has a unique index.
+  The schedule PATCH schema does not allow `queue_id`.
+- **S6. User headers.** A user may not set `Relay-*`, `Host`,
+  `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `TE` or
+  `Proxy-*`. Header names must be RFC 7230 tokens and values may not contain
+  CR or LF; both are checked when the job is created. Relay's own headers are
+  merged last.
+- **S7. Secrets at rest.**
+  - `signing_secret` and `payload.headers` values are encrypted with
+    AES-256-GCM, using `RELAY_ENCRYPTION_KEY` (required, 32 bytes).
+  - API responses and logs show header values as `"••••"` when the header
+    name matches `/auth|token|key|secret|cookie/i`.
+  - Dead-letter entries keep the encrypted form.
+- **S8. Worker data and registration.**
+  - `/api/workers*` is limited to org owners and admins.
+  - `ALLOW_REGISTRATION` defaults to `false` once one user exists.
+  - The deployment model is documented as one organization per install,
+    for multi-team use within a company.
+- **S9. Auth details.**
+  - `jwt.verify` is called with `{ algorithms: ['HS256'] }`.
+  - `JWT_SECRET` must be at least 32 bytes.
+  - The receiver snippet uses `timingSafeEqual`, allows at most 5 minutes of
+    timestamp difference, and accepts any `v1=` entry.
+  - The signature covers the exact bytes sent, with an empty string for
+    requests that have no body.
+- **S10. HTTP hardening.**
+  - `express.json({ limit: '1mb' })` on `/api`. On `/v1`, 300KB for a single
+    job and 5MB for a batch.
+  - Rate limits on `/api/auth/*`.
+  - CORS on `/api` is limited to `DASHBOARD_ORIGIN`.
+  - `helmet` is added.
+  - `/metrics` requires `METRICS_TOKEN` or binds to an internal interface
+    only.

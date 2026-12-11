@@ -1,7 +1,7 @@
 # Relay v2: a self-hosted HTTP job and cron scheduler you can trust
 
 Date: 2026-12-11
-Status: Draft, waiting for owner approval
+Status: Draft, reviewed by a builder check, waiting for owner approval
 
 ## 1. Intent and why
 
@@ -68,6 +68,9 @@ directly on what Relay already does well.
 - The demo experience (seed data, `fail_randomly`, dashboard) regresses.
 
 ## 3. Constraints
+- MongoDB 6.0+ (standalone or replica set) and Atlas. CI tests on
+  `mongo:6` and `mongo:7`. Partial indexes use only `$type`, `$exists: true`
+  and comparison operators.
 - The stack stays as it is: Node 18+ (use Node 20 in Docker), TypeScript,
   Express, the MongoDB driver v6, React and Vite. MongoDB is the only
   infrastructure dependency.
@@ -94,6 +97,7 @@ directly on what Relay already does well.
 | B8 | Cron jobs are inserted with `priority: 0` and `max_attempts: 5` hard-coded, ignoring the queue's policy | `worker.ts:328-332` | Inconsistent behaviour |
 | B9 | `JWT_SECRET` silently falls back to `'dev-secret-change-me'`. Project `api_key` is generated with `Math.random` and never used for auth | `middleware/auth.ts:4`, `routes/projects.ts:80` | Insecure default; API keys are decorative |
 | B10 | Every heartbeat inserts a row into `worker_heartbeats` and nothing ever expires them | `worker.ts:62` | Unbounded collection growth |
+| B12 | `init-mongo.js` uses `$ne` in `partialFilterExpression`, which MongoDB rejects. mongosh stops at the first error, so the claim, idempotency, batch and throughput indexes after it were probably never created | `db/init-mongo.js:42-51` | Slow claims; the idempotency uniqueness that B6's fix relies on is missing |
 | B11 | If graceful shutdown hits its 30s deadline, the worker exits and leaves running jobs `running` | `worker.ts:373-385` | Same as B4 |
 
 ## 5. Approaches considered
@@ -141,6 +145,13 @@ path to real use. B is deferred.
                                      [completed]
 ```
 
+- **Cancel:** allowed from `scheduled`, `queued`, `retrying` and `running`.
+  Cancelling a `running` job is a fenced transition to `cancelled` made by
+  the API. Because the API made that transition, it also decrements
+  `running_count`. The worker's next lease renewal (every `lease_ms / 3`,
+  capped at 5s) fails its fenced update, so the worker aborts the handler
+  and releases nothing. The HTTP request may already have been delivered.
+  The docs say cancel is best-effort for jobs that are running.
 - `scheduled` stays as a status, because it is visible and useful in the
   UI. Fix for B1: the **claim query itself** treats a `scheduled` job whose
   `run_at <= now` as claimable (`status ∈ {queued, scheduled, retrying}`
@@ -155,8 +166,11 @@ path to real use. B is deferred.
 
 Each claim atomically sets:
 - `lease_owner` (worker id)
-- `lease_expires_at = now + lease_ms`, where `lease_ms` is the job timeout
-  plus a 30s grace period
+- `lease_expires_at = now + lease_ms`, where `lease_ms` is the job's
+  effective timeout plus a 30s grace period. The effective timeout is
+  **snapshotted onto the job at creation** as `timeout_ms`. The claim uses
+  an aggregation-pipeline update (`$add: ['$$NOW', '$timeout_ms', 30000]`)
+  so the lease is set in the same atomic step.
 - `fence`, which is incremented by `$inc` on every claim
 
 All later writes for that attempt (completion, failure, retry scheduling,
@@ -168,12 +182,16 @@ overwrite a reassigned job.
 
 - **Lease renewal:** while a job runs, the worker extends
   `lease_expires_at` every `lease_ms / 3`, using the same fenced update.
-- **Reaper:** runs in every worker every 10s and does one
-  `updateMany({ status: 'running', lease_expires_at: { $lt: now } })`. It
-  moves those jobs to `retrying` with `run_at = now` and counts the lost
-  attempt as a failed attempt with `error: 'lease expired (worker lost)'`.
-  If attempts are exhausted, it dead-letters them instead. The reaper is
-  idempotent, so it is safe in every worker and needs no leader.
+- **Reaper:** runs in every worker every 10s. It finds
+  `{ status: 'running', lease_expires_at: { $lt: now } }` (limit 100) and
+  then, for each job, makes a **fenced** conditional update
+  (`{ id, fence, status: 'running' }`). That update moves the job to
+  `retrying` with `run_at = now` and counts the lost attempt as failed, with
+  `error: 'lease expired (worker lost)'`. If attempts are exhausted, it
+  dead-letters the job instead and writes `dead_letter_entries`. Only the
+  reaper whose fenced update matched does the follow-up work: it closes the
+  execution row and decrements the queue's `running_count`. This makes the
+  reaper safe to run in every worker without a leader.
 - **Execution record:** a `job_executions` row left `running` by a dead
   worker is closed by the reaper with `status: 'lost'`.
 - **Shutdown deadline (B11):** when the deadline passes, the worker aborts
@@ -196,9 +214,16 @@ A new field `queues.running_count` acts as a slot counter.
 - **Claim, step 2, take a job** with the fenced claim in 6.2. If no job is
   available, give the slot back with `$inc: -1`.
 - Every exit from `running` (complete, fail, reap, release or cancel)
-  decrements the counter. To be robust against drift (a worker crashing
-  between the two steps), the reaper also **recomputes** each queue's
-  `running_count` from the actual number of running jobs every 60s.
+  decrements the counter. Only the party whose fenced transition out of
+  `running` matched does the decrement, so a slot is never released twice
+  or not at all.
+- **Drift repair:** a worker that crashes between steps 1 and 2 leaks a
+  slot. Each slot reservation records `{ worker_id, reserved_at }` in a small
+  `queue_slot_reservations` collection, and that record is deleted once the
+  claim succeeds or the slot is returned. The reaper deletes reservations
+  older than 60s whose worker heartbeat is stale and decrements the counter
+  for each one it deletes. There is **no blind count-and-set recompute**,
+  because that would race with live claims and break the guarantee.
 
 This uses two single-document atomic operations. It needs no multi-document
 transactions and so works on a standalone mongod. That matters because the
@@ -206,13 +231,20 @@ README supports local single-node Mongo, where transactions are unavailable.
 
 ### 6.4 Exactly-once cron materialization (B2, B8)
 
-Each due template is claimed atomically:
-`scheduled_jobs.findOneAndUpdate({ id, is_active: true, next_run_at: <the value read> }, { $set: { next_run_at: <next>, last_run_at: now } })`.
-Only the worker whose conditional update matches inserts the job. In
-addition, a cron-created job gets a deterministic idempotency key
-`cron:<template_id>:<tick ISO timestamp>`, so a crash between those two
-steps cannot cause a double insert. This takes the place of a leader lock:
-it is simpler, and it is safe with any number of workers.
+For each due template, with `T` being the tick, i.e. the `next_run_at`
+value that was read:
+1. **Insert first.** Insert the job with the deterministic idempotency key
+   `cron:<template_id>:<T ISO>`. If the unique index raises duplicate key
+   `11000`, another worker already created it. Treat that as success and
+   continue.
+2. **Then advance.**
+   `scheduled_jobs.updateOne({ id, next_run_at: T }, { $set: { next_run_at: <next>, last_run_at: now } })`.
+   If no document matches, another worker already advanced the template.
+
+A crash between steps 1 and 2 leaves the template due. The next pass
+retries step 1, which deduplicates, and then advances. Ticks are never lost
+and never doubled. This takes the place of a leader lock: it is simpler,
+and it is safe with any number of workers.
 
 - Missed ticks while everything was down: run **at most one** catch-up job
   per template, then jump to the next future tick. This is the common
@@ -227,11 +259,16 @@ it is simpler, and it is safe with any number of workers.
 
 The handler signature gains `signal: AbortSignal` in `JobContext`. The
 worker creates an `AbortController` for each attempt and aborts it when the
-timeout fires, the lease is lost or the worker shuts down. The timer is
-cleared in `finally`. The `http` handler passes `signal` to `fetch`, so the
-request is really cancelled. `sleep` honours the signal. The per-job
-timeout is `job.timeout_seconds`, falling back to `queue.default_timeout_seconds`
-and then to 300s.
+timeout fires, the lease is lost (a renewal's fenced update matches nothing)
+or the worker shuts down. The timer is cleared in `finally`. The `http`
+handler passes `signal` to `fetch`, so the request is really cancelled.
+`sleep` honours the signal.
+
+**Timeout precedence**, resolved once at creation and stored as
+`job.timeout_ms`: the top-level `timeout_seconds` on the create request,
+then `payload.timeout_seconds` for `http` jobs (accepted for convenience
+and copied to the top level), then `queue.default_timeout_seconds`, then
+300s. The maximum is 900s.
 
 ### 6.6 The `http` job type (the headline feature)
 
@@ -264,8 +301,10 @@ Delivery behaviour:
   - Other `4xx` → **non-retryable**: the job goes straight to dead-letter
     with reason `non_retryable_status`. The receiver can also force this
     with a `Relay-No-Retry: true` response header.
-- **SSRF guard (anti-goal):** before every request (including after DNS
-  resolution, so DNS rebinding is covered), refuse loopback, private
+- **SSRF guard (anti-goal):** the outbound request uses an undici `Agent`
+  whose `connect.lookup` resolves the hostname, checks **every** resolved
+  address and connects only to a checked address. This pins the IP, so DNS
+  rebinding between check and connect is not possible. It refuses loopback, private
   (RFC1918), link-local, CGNAT and metadata addresses (169.254.169.254) and
   non-http(s) schemes. Developers who need localhost can opt out with
   `RELAY_ALLOW_PRIVATE_TARGETS=true`, which docker-compose dev sets. Redirects
@@ -274,8 +313,10 @@ Delivery behaviour:
   capped at 256KB when the job is created.
 
 The other built-in handlers (`sleep`, `log_message`, `fail_randomly`) stay
-for demos and tests. The old `http_request` stays as an alias of `http` for
-compatibility.
+for demos and tests. The old `http_request` keeps its **current behaviour**
+(defaults to GET, no body, all non-2xx retryable, unsigned). It is marked
+deprecated in the docs and gains only the SSRF guard and the abort signal,
+so existing jobs and templates don't change behaviour silently.
 
 ### 6.7 Retries (B7 and an addition)
 
@@ -292,6 +333,12 @@ compatibility.
 - New header: `Authorization: Bearer rk_live_<32 bytes base62>`. Only a
   SHA-256 hash is stored (`projects.api_key_hash`), plus a visible prefix
   for the UI. The full key is shown once, at creation or rotation.
+- **Existing keys are not carried over.** They were generated with
+  `Math.random` and were never used for auth. The migration `$unset`s
+  `projects.api_key`, drops its unique index and creates a unique **partial**
+  index on `api_key_hash` (`{ $type: 'string' }`). Projects start with no
+  key until one is generated in Settings. The dashboard's project responses
+  stop returning `api_key` and return `api_key_prefix`, or null.
 - A new **public API** is mounted at `/v1`. It is scoped to the key's
   project, so callers never pass an org or project id:
   - `POST /v1/queues/:queueName/jobs` creates a job with the same body as
@@ -313,8 +360,13 @@ compatibility.
 ### 6.9 Idempotent creation (B6)
 
 Insert first. On duplicate-key error `11000`, fetch and return the existing
-job with `200` and `deduplicated: true`. The unique partial index already
-exists in `init-mongo.js`. The migration makes sure it exists.
+job with `200` and `deduplicated: true`. This depends on the unique partial
+index `{ queue_id: 1, idempotency_key: 1 }`, which today is defined with an
+invalid `$ne` filter (B12). The migration drops any existing index with that
+key pattern and recreates it with `partialFilterExpression: { idempotency_key: { $type: 'string' } }`.
+The `batch_id` index is fixed the same way. Before building the unique
+index, the migration also reports any existing duplicates (data written
+while the index was missing) and nulls out their keys.
 
 ### 6.10 Queue rate limiting (new, small)
 
@@ -359,11 +411,13 @@ inside a single `findOneAndUpdate` with an aggregation-pipeline update.
 - Dockerfiles for server (one image, two commands) and client.
 - `server/src/migrate.ts`: creates indexes (replaces the reliance on
   `mongosh init-mongo.js`), backfills `running_count`, `fence: 0`, retry
-  snapshots and the API key hash, and moves `claimed` jobs to `queued`. It
+  and timeout snapshots, applies the API key changes (6.8) and the index
+  fixes (B12), and moves `claimed` jobs to `queued`. It
   is idempotent.
 - README rewritten around the new positioning: a quickstart, a "delivery
   guarantees" section, the signature verification snippet and the chaos
-  test results. `docs/design-decisions.md` is updated: the "crashed workers
+  test results. `db/init-mongo.js` is removed in favour of `npm run migrate`.
+  `docs/design-decisions.md` is updated: the "crashed workers
   aren't detected" section becomes "how lease, fencing and reaper work".
 - GitHub Actions CI runs typecheck, lint, unit tests and integration tests
   against a `mongo:7` service container.
@@ -377,7 +431,7 @@ inside a single `findOneAndUpdate` with an aggregation-pipeline update.
   cron next-tick and catch-up logic.
 - **Integration tests** (Jest, real Mongo through `mongodb-memory-server`
   in replica-set mode locally and the `mongo:7` service in CI): one
-  regression test per bug B1 to B11, written to fail on the current code
+  regression test per bug B1 to B12, written to fail on the current code
   first. Examples:
   - B2: start 5 scheduler loops concurrently against one due template and
     assert exactly 1 job is created.
@@ -397,7 +451,7 @@ inside a single `findOneAndUpdate` with an aggregation-pipeline update.
 ## 7. Delivery order (each step is a reviewable unit)
 
 1. Test harness: integration setup with real Mongo, plus CI.
-2. Correctness core: B1, B3, B4, B5, B6, B7, B10, B11 (leases, fencing,
+2. Correctness core: B12 first (indexes via `migrate.ts`), then B1, B3, B4, B5, B6, B7, B10, B11 (leases, fencing,
    reaper, abort, slot counter, idempotency, policy snapshot, TTL), plus
    `migrate.ts`.
 3. Exactly-once cron: B2, B8 and timezone.
@@ -421,3 +475,12 @@ inside a single `findOneAndUpdate` with an aggregation-pipeline update.
   when available.
 - Lint setup for the server. The client already uses oxlint, so reuse it
   if that's convenient.
+
+## 9. Calls made by the designer (owner to check)
+- Approach 1 (harden on MongoDB) and Option A (Relay calls your URL) were
+  both picked on the owner's delegation.
+- Existing project `api_key` values are discarded, not migrated.
+- Running jobs can be cancelled, best-effort.
+- `http_request` keeps its old behaviour and is deprecated, not aliased.
+- At-least-once delivery, not exactly-once, is the stated guarantee.
+- SSE live updates are the first item to cut if time runs short.

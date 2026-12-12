@@ -5,6 +5,7 @@ import { makeOrgProjectQueue, makeJob } from '../helpers/factories';
 import { reserveSlot } from '../../src/core/slots';
 import { claimJob } from '../../src/core/claim';
 import { finishAttempt } from '../../src/core/attempt';
+import { renewLease } from '../../src/core/lease';
 import { reapExpiredLeases, repairSlots } from '../../src/core/reaper';
 
 const RETRY = { strategy: 'fixed', base_delay_seconds: 10, max_delay_seconds: 100, max_attempts: 3 };
@@ -89,15 +90,36 @@ describe('reaper', () => {
     expect(await runningCount(queue.id)).toBe(0);
   });
 
-  it('two concurrent reapers reap each job once', async () => {
+  it('does not reap a lease renewed after the reaper read it (requireExpiredLease)', async () => {
     const queue = await newQueue();
-    for (let i = 0; i < 10; i++) {
+    const { job, claimed } = await claimOne(queue);
+    await expire(job.id);
+    // Reaper has read the doc as expired; the worker then renews (same fence).
+    expect(await renewLease(db, claimed)).toBe('renewed');
+    const res = await finishAttempt(db, claimed, { kind: 'lost' }, { requireExpiredLease: true });
+    expect(res).toBe('fenced_out');
+    expect((await db.collection('jobs').findOne({ id: job.id }))!.status).toBe('running');
+    expect(await runningCount(queue.id)).toBe(1);
+    expect(await db.collection('job_executions').findOne({ id: claimed.execution_id })).toMatchObject({
+      status: 'running',
+    });
+  });
+
+  it('three concurrent reapers reap each job once', async () => {
+    const queue = await newQueue();
+    const ids: string[] = [];
+    for (let i = 0; i < 30; i++) {
       const { job } = await claimOne(queue);
+      ids.push(job.id);
       await expire(job.id);
     }
-    const [a, b] = await Promise.all([reapExpiredLeases(db), reapExpiredLeases(db)]);
-    expect(a + b).toBe(10);
-    expect(await db.collection('job_executions').countDocuments({ status: 'lost' })).toBe(10);
+    const counts = await Promise.all([reapExpiredLeases(db, 50), reapExpiredLeases(db, 50), reapExpiredLeases(db, 50)]);
+    expect(counts.reduce((a, b) => a + b, 0)).toBe(30);
+    expect(await db.collection('job_executions').countDocuments({ status: 'lost' })).toBe(30);
+    for (const id of ids) {
+      expect((await db.collection('jobs').findOne({ id }))!.attempt_count).toBe(1);
+      expect(await db.collection('job_logs').countDocuments({ job_id: id })).toBe(1);
+    }
     expect(await runningCount(queue.id)).toBe(0);
   });
 
@@ -128,6 +150,33 @@ describe('reaper', () => {
       await claimOne(queue);
       expect(await repairSlots(db)).toEqual({ orphanedReleased: 0, deadWorkerReleased: 0 });
       expect(await runningCount(queue.id)).toBe(1);
+    });
+
+    it('removes only the orphaned reservation by id and leaves a live one (and running_count) consistent', async () => {
+      const queue = await newQueue();
+      const { claimed } = await claimOne(queue); // reservation B attached to running job
+      const finished = await makeJob(db, queue.id, { status: 'completed' });
+      const resA = { id: uuidv4(), queue_id: queue.id, worker_id: 'w0', job_id: finished.id, reserved_at: new Date() };
+      await db.collection('queue_slot_reservations').insertOne(resA);
+      await db.collection('queues').updateOne({ id: queue.id }, { $set: { running_count: 2 } });
+      expect(await repairSlots(db)).toEqual({ orphanedReleased: 1, deadWorkerReleased: 0 });
+      expect(await db.collection('queue_slot_reservations').findOne({ id: resA.id })).toBeNull();
+      expect(await db.collection('queue_slot_reservations').findOne({ id: claimed.reservation_id })).not.toBeNull();
+      expect(await runningCount(queue.id)).toBe(1);
+    });
+
+    it('reaches orphans beyond the first batch of healthy reservations', async () => {
+      const queue = await newQueue();
+      const healthy = await makeJob(db, queue.id, { status: 'running', fence: 1 });
+      const orphan = await makeJob(db, queue.id, { status: 'completed' });
+      const rows = [];
+      for (let i = 0; i < 510; i++)
+        rows.push({ id: uuidv4(), queue_id: queue.id, worker_id: 'w', job_id: healthy.id, reserved_at: new Date() });
+      rows.push({ id: uuidv4(), queue_id: queue.id, worker_id: 'w', job_id: orphan.id, reserved_at: new Date() });
+      await db.collection('queue_slot_reservations').insertMany(rows);
+      await db.collection('queues').updateOne({ id: queue.id }, { $set: { running_count: 511 } });
+      expect(await repairSlots(db)).toEqual({ orphanedReleased: 1, deadWorkerReleased: 0 });
+      expect(await runningCount(queue.id)).toBe(510);
     });
 
     it("releases a dead worker's unattached reservation and not a live worker's", async () => {

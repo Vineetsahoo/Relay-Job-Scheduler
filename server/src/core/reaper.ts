@@ -1,7 +1,6 @@
 import { Db } from 'mongodb';
 import { ClaimedJob } from '../types';
 import { finishAttempt } from './attempt';
-import { releaseSlotForJob } from './slots';
 
 /**
  * Lease reaper and slot repair (spec 6.2, 6.3, B4, B11, R1, R7).
@@ -38,10 +37,10 @@ export async function reapExpiredLeases(db: Db, limit = 100): Promise<number> {
     const exec = await db
       .collection('job_executions')
       .findOne({ job_id: rest.id, fence: rest.fence, status: 'running' }, { projection: { id: 1 } });
-    // Cast: finishAttempt reads only job fields, fence and execution_id (optional
-    // in practice). reservation_id is unused because slots are released by job_id.
-    const job = { ...rest, execution_id: exec?.id } as unknown as ClaimedJob;
-    if ((await finishAttempt(db, job, { kind: 'lost' })) === 'applied') applied++;
+    // reservation_id is absent: finishAttempt releases the slot by job_id.
+    const job = { ...rest, execution_id: exec?.id } as ClaimedJob;
+    // requireExpiredLease: the read above may be stale; the write re-checks expiry.
+    if ((await finishAttempt(db, job, { kind: 'lost' }, { requireExpiredLease: true })) === 'applied') applied++;
   }
   return applied;
 }
@@ -51,20 +50,26 @@ export async function repairSlots(db: Db): Promise<{ orphanedReleased: number; d
   let orphanedReleased = 0;
   let deadWorkerReleased = 0;
 
-  // 1. Attached reservations whose job is no longer running.
-  const attached = await reservations.find({ job_id: { $ne: null } }).limit(REPAIR_BATCH).toArray();
-  if (attached.length) {
-    const running = new Set(
-      (
-        await db
-          .collection('jobs')
-          .find({ id: { $in: attached.map((r) => r.job_id) }, status: 'running' }, { projection: { id: 1 } })
-          .toArray()
-      ).map((j) => j.id)
-    );
-    for (const r of attached) {
-      if (running.has(r.job_id)) continue;
-      if (await releaseSlotForJob(db, r.queue_id, r.job_id)) orphanedReleased++;
+  // 1. Attached reservations whose job is no longer running. The $lookup keeps only
+  // orphans, so they are reachable however many healthy reservations exist.
+  const orphans = await reservations
+    .aggregate([
+      { $match: { job_id: { $ne: null } } },
+      { $lookup: { from: 'jobs', localField: 'job_id', foreignField: 'id', as: 'job' } },
+      { $match: { job: { $not: { $elemMatch: { status: 'running' } } } } },
+      { $limit: REPAIR_BATCH },
+      { $project: { id: 1, queue_id: 1, job_id: 1 } },
+    ])
+    .toArray();
+  for (const r of orphans) {
+    // Residual window: between this re-check and the delete a re-claim could attach
+    // a NEW reservation, but we delete by this reservation's id, so only it goes.
+    const stillRunning = await db.collection('jobs').findOne({ id: r.job_id, status: 'running' }, { projection: { _id: 1 } });
+    if (stillRunning) continue;
+    const del = await reservations.deleteOne({ id: r.id, queue_id: r.queue_id });
+    if (del.deletedCount === 1) {
+      await db.collection('queues').updateOne({ id: r.queue_id }, { $inc: { running_count: -1 } });
+      orphanedReleased++;
     }
   }
 
@@ -74,6 +79,7 @@ export async function repairSlots(db: Db): Promise<{ orphanedReleased: number; d
       job_id: null,
       $expr: { $lt: ['$reserved_at', { $subtract: ['$$NOW', RESERVATION_STALE_MS] }] },
     })
+    .sort({ reserved_at: 1 })
     .limit(REPAIR_BATCH)
     .toArray();
   if (stale.length) {

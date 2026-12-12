@@ -72,7 +72,8 @@ export type ClaimedJob = JobDoc & {
   status: 'running';
   fence: number;
   reservation_id: string;
-  execution_id: string;
+  /** Absent on docs built by the reaper when the execution row is missing. */
+  execution_id?: string;
 };
 
 export interface AuthedUser {

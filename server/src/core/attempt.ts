@@ -43,7 +43,7 @@ export async function finishAttempt(
   db: Db,
   job: ClaimedJob,
   outcome: AttemptOutcome,
-  opts: { random?: () => number } = {}
+  opts: { random?: () => number; requireExpiredLease?: boolean } = {}
 ): Promise<'applied' | 'fenced_out'> {
   const attempt = (job.attempt_count ?? 0) + 1;
   const lit = (v: unknown) => ({ $literal: v });
@@ -124,9 +124,13 @@ export async function finishAttempt(
   }
   if (httpStatus !== undefined) set.last_http_status = httpStatus;
 
-  const res = await db
-    .collection('jobs')
-    .updateOne({ id: job.id, fence: job.fence, status: 'running' }, [{ $set: set }]);
+  // Reaper only: re-check expiry atomically so a lease renewed after the reaper's
+  // read (same fence) is not killed.
+  const filter: Record<string, unknown> = { id: job.id, fence: job.fence, status: 'running' };
+  if (opts.requireExpiredLease && outcome.kind === 'lost') {
+    filter.$expr = { $lt: ['$lease_expires_at', '$$NOW'] };
+  }
+  const res = await db.collection('jobs').updateOne(filter, [{ $set: set }]);
   if (res.matchedCount !== 1) return 'fenced_out';
 
   // Reaped docs may have no execution (e.g. the claimer died before inserting it).

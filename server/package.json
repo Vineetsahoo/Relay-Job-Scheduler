@@ -9,6 +9,7 @@
     "start": "node dist/index.js",
     "start:worker": "node dist/worker.js",
     "test": "npm run test:unit && npm run test:integration",
+    "migrate": "ts-node src/migrate.ts",
     "seed": "ts-node src/seed.ts",
     "seed:force": "ts-node src/seed.ts --force",
     "test:unit": "jest --selectProjects unit",

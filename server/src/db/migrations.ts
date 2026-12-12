@@ -1,0 +1,186 @@
+import { Db } from 'mongodb';
+import { dropIndexIfExists, ensureIndexes } from './indexes';
+
+export const SCHEMA_VERSION = 2;
+
+export interface MigrationReport {
+  duplicatesCleared: number;
+  jobsBackfilled: number;
+  claimedRequeued: number;
+  runningLeasesExpired: number;
+}
+
+const DEFAULT_TIMEOUT_MS = 300_000;
+const DEFAULT_TIMEOUT_SECONDS = 300;
+// Mirrors the v1 worker's built-in default policy.
+const DEFAULT_RETRY = {
+  strategy: 'fixed',
+  base_delay_seconds: 30,
+  max_delay_seconds: 3600,
+  max_attempts: 5,
+};
+
+type RetrySnapshot = typeof DEFAULT_RETRY;
+
+export async function assertSchemaVersion(db: Db): Promise<void> {
+  const doc = await db.collection('meta').findOne({ key: 'schema_version' });
+  const version = typeof doc?.value === 'number' ? doc.value : 1;
+  if (version < SCHEMA_VERSION) {
+    throw new Error(
+      `Database schema is v${version}; run "npm run migrate" (requires all v1 workers stopped)`
+    );
+  }
+}
+
+/**
+ * Keeps the oldest job per (queue_id, idempotency_key) and nulls the key on
+ * the rest, so the unique index can be built. Returns how many were cleared.
+ */
+async function clearDuplicateIdempotencyKeys(db: Db): Promise<number> {
+  const jobs = db.collection('jobs');
+  const groups = await jobs
+    .aggregate(
+      [
+        { $match: { idempotency_key: { $type: 'string' } } },
+        {
+          $group: {
+            _id: { q: '$queue_id', k: '$idempotency_key' },
+            n: { $sum: 1 },
+            docs: { $push: { id: '$id', created_at: '$created_at' } },
+          },
+        },
+        { $match: { n: { $gt: 1 } } },
+      ],
+      { allowDiskUse: true }
+    )
+    .toArray();
+
+  let cleared = 0;
+  for (const g of groups) {
+    const docs = (g.docs as { id: string; created_at?: Date }[]).slice().sort((a, b) => {
+      const ta = a.created_at ? new Date(a.created_at).getTime() : 0;
+      const tb = b.created_at ? new Date(b.created_at).getTime() : 0;
+      return ta - tb || String(a.id).localeCompare(String(b.id));
+    });
+    const newer = docs.slice(1).map((d) => d.id);
+    const res = await jobs.updateMany(
+      { id: { $in: newer }, queue_id: g._id.q, idempotency_key: g._id.k },
+      { $set: { idempotency_key: null } }
+    );
+    cleared += res.modifiedCount;
+  }
+  return cleared;
+}
+
+async function retrySnapshotFor(db: Db, queue: Record<string, any>): Promise<RetrySnapshot> {
+  if (!queue.retry_policy_id) return DEFAULT_RETRY;
+  const p = await db.collection('retry_policies').findOne({ id: queue.retry_policy_id });
+  if (!p) return DEFAULT_RETRY;
+  return {
+    strategy: p.strategy,
+    base_delay_seconds: p.base_delay_seconds,
+    max_delay_seconds: p.max_delay_seconds,
+    max_attempts: p.max_attempts,
+  };
+}
+
+/** Fills fence, release_count, timeout_ms and retry on v1 jobs. */
+async function backfillJobs(db: Db): Promise<number> {
+  const jobs = db.collection('jobs');
+  // `field: null` matches both missing and null, consistent with $ifNull below.
+  const needsBackfill = {
+    $or: [{ fence: null }, { release_count: null }, { timeout_ms: null }, { retry: null }],
+  };
+  const pipeline = (retry: RetrySnapshot) => [
+    {
+      $set: {
+        fence: { $ifNull: ['$fence', 0] },
+        release_count: { $ifNull: ['$release_count', 0] },
+        timeout_ms: { $ifNull: ['$timeout_ms', DEFAULT_TIMEOUT_MS] },
+        retry: { $ifNull: ['$retry', { $literal: retry }] },
+      },
+    },
+  ];
+
+  let modified = 0;
+  const queues = await db.collection('queues').find({}).toArray();
+  for (const q of queues) {
+    const res = await jobs.updateMany(
+      { queue_id: q.id, ...needsBackfill },
+      pipeline(await retrySnapshotFor(db, q))
+    );
+    modified += res.modifiedCount;
+  }
+  // Jobs whose queue is missing get the default policy.
+  const rest = await jobs.updateMany(needsBackfill, pipeline(DEFAULT_RETRY));
+  return modified + rest.modifiedCount;
+}
+
+async function backfillQueues(db: Db): Promise<void> {
+  const queues = db.collection('queues');
+  const actual = await db
+    .collection('jobs')
+    .aggregate([{ $match: { status: 'running' } }, { $group: { _id: '$queue_id', n: { $sum: 1 } } }])
+    .toArray();
+  const byQueue = new Map<string, number>(actual.map((a) => [a._id as string, a.n as number]));
+
+  // Only queues that have no counter yet: re-running must not clobber a live v2 counter.
+  const missing = await queues.find({ running_count: null }, { projection: { id: 1 } }).toArray();
+  for (const q of missing) {
+    await queues.updateOne({ id: q.id, running_count: null }, { $set: { running_count: byQueue.get(q.id) ?? 0 } });
+  }
+  await queues.updateMany({ rate_limit: { $exists: false } }, { $set: { rate_limit: null } });
+  await queues.updateMany(
+    { default_timeout_seconds: { $exists: false } },
+    { $set: { default_timeout_seconds: DEFAULT_TIMEOUT_SECONDS } }
+  );
+}
+
+/** Spec 6.8: v1 keys are discarded. The unique index goes first, otherwise
+ *  unsetting api_key on several projects would collide on null. */
+async function resetProjectKeys(db: Db): Promise<void> {
+  await dropIndexIfExists(db, 'projects', 'api_key_1');
+  await db.collection('projects').updateMany({ api_key: { $exists: true } }, { $unset: { api_key: '' } });
+}
+
+/**
+ * Upgrades a v1 database to schema v2. Idempotent. All v1 workers must be
+ * stopped first (R2). No multi-document transactions are used: every step is
+ * safe to repeat.
+ */
+export async function runMigrations(db: Db): Promise<MigrationReport> {
+  const report: MigrationReport = {
+    duplicatesCleared: 0,
+    jobsBackfilled: 0,
+    claimedRequeued: 0,
+    runningLeasesExpired: 0,
+  };
+
+  // Must precede the unique idempotency index build.
+  report.duplicatesCleared = await clearDuplicateIdempotencyKeys(db);
+  await resetProjectKeys(db);
+  await ensureIndexes(db);
+
+  report.jobsBackfilled = await backfillJobs(db);
+  await backfillQueues(db);
+
+  const jobs = db.collection('jobs');
+  const requeued = await jobs.updateMany(
+    { status: 'claimed' },
+    { $set: { status: 'queued', claimed_by: null, claimed_at: null } }
+  );
+  report.claimedRequeued = requeued.modifiedCount;
+
+  // Running jobs from v1 have no lease: expire them now so the reaper picks them up (R2).
+  const expired = await jobs.updateMany({ status: 'running', lease_expires_at: null }, [
+    { $set: { lease_expires_at: '$$NOW' } },
+  ]);
+  report.runningLeasesExpired = expired.modifiedCount;
+
+  await db.collection('meta').updateOne(
+    { key: 'schema_version' },
+    { $max: { value: SCHEMA_VERSION }, $set: { updated_at: new Date() } },
+    { upsert: true }
+  );
+  return report;
+}

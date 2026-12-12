@@ -10,7 +10,6 @@ for storage, and **React + Vite** on the frontend.
 ```
 job-scheduler/
 ├── db/
-│   ├── init-mongo.js      # run once to create indexes
 │   └── schema.sql         # legacy reference only — PostgreSQL original schema
 ├── server/                # REST API + worker service (same codebase, two entrypoints)
 ├── client/                # React dashboard
@@ -35,14 +34,15 @@ If you have MongoDB installed locally it's already running on `mongodb://localho
 1. Create a free cluster at [mongodb.com/atlas](https://www.mongodb.com/atlas).
 2. Copy your connection string from **Connect → Drivers** (it looks like `mongodb+srv://...`).
 
-### Create indexes (recommended)
-Run the init script once from the project root to create all performance indexes:
+### Create indexes and migrate
+Run the migration once from `server/` (after setting `MONGODB_URI` in `server/.env`). It creates all indexes and upgrades older data; it is safe to re-run:
 
 ```bash
-mongosh "mongodb://localhost:27017/job_scheduler" db/init-mongo.js
+cd server
+npm run migrate
 ```
 
-Replace the URI with your Atlas connection string if using Atlas.
+When upgrading from v1, stop all v1 workers first.
 
 ---
 

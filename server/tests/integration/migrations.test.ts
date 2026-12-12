@@ -1,0 +1,165 @@
+import { Db } from 'mongodb';
+import { startTestDb, stopTestDb } from '../helpers/db';
+import { makeOrgProjectQueue, makeJob } from '../helpers/factories';
+import { ensureIndexes } from '../../src/db/indexes';
+import { runMigrations, assertSchemaVersion, SCHEMA_VERSION } from '../../src/db/migrations';
+
+describe('indexes and migrations', () => {
+  let db: Db;
+
+  beforeAll(async () => {
+    db = await startTestDb();
+  });
+  afterAll(async () => {
+    await stopTestDb();
+  });
+  // resetDb keeps indexes; these tests need a pristine (index-free) database.
+  beforeEach(async () => {
+    await db.dropDatabase();
+  });
+
+  const indexByKey = async (collection: string, key: Record<string, number>) => {
+    const all = await db.collection(collection).listIndexes().toArray();
+    return all.find((ix) => JSON.stringify(ix.key) === JSON.stringify(key));
+  };
+  const idempotencyKey = { queue_id: 1, idempotency_key: 1 };
+
+  it('creates the idempotency index with a $type filter', async () => {
+    await ensureIndexes(db);
+    const ix = await indexByKey('jobs', idempotencyKey);
+    expect(ix?.unique).toBe(true);
+    expect(ix?.partialFilterExpression).toEqual({ idempotency_key: { $type: 'string' } });
+  });
+
+  it('replaces a legacy index', async () => {
+    await db.collection('jobs').createIndex(idempotencyKey, {
+      unique: true,
+      partialFilterExpression: { idempotency_key: { $exists: true } },
+    });
+    await runMigrations(db);
+    const ix = await indexByKey('jobs', idempotencyKey);
+    expect(ix?.unique).toBe(true);
+    expect(ix?.partialFilterExpression).toEqual({ idempotency_key: { $type: 'string' } });
+  });
+
+  it('clears duplicate idempotency keys before building the unique index', async () => {
+    const { queue } = await makeOrgProjectQueue(db);
+    const older = await makeJob(db, queue.id, { idempotency_key: 'k1', created_at: new Date(1000) });
+    const newer = await makeJob(db, queue.id, { idempotency_key: 'k1', created_at: new Date(2000) });
+    const report = await runMigrations(db);
+    expect(report.duplicatesCleared).toBe(1);
+    expect((await db.collection('jobs').findOne({ id: older.id }))?.idempotency_key).toBe('k1');
+    expect((await db.collection('jobs').findOne({ id: newer.id }))?.idempotency_key).toBeNull();
+    expect((await indexByKey('jobs', idempotencyKey))?.unique).toBe(true);
+  });
+
+  it('backfills v2 fields', async () => {
+    const withPolicy = await makeOrgProjectQueue(db, { queue: { retry_policy_id: 'rp1' } });
+    await db.collection('retry_policies').insertOne({
+      id: 'rp1',
+      strategy: 'exponential',
+      base_delay_seconds: 10,
+      max_delay_seconds: 600,
+      max_attempts: 7,
+    });
+    const noPolicy = await makeOrgProjectQueue(db);
+    const a = await makeJob(db, withPolicy.queue.id);
+    const b = await makeJob(db, noPolicy.queue.id);
+
+    const report = await runMigrations(db);
+    expect(report.jobsBackfilled).toBe(2);
+
+    const ja = await db.collection('jobs').findOne({ id: a.id });
+    expect(ja).toMatchObject({
+      fence: 0,
+      release_count: 0,
+      timeout_ms: 300000,
+      retry: { strategy: 'exponential', base_delay_seconds: 10, max_delay_seconds: 600, max_attempts: 7 },
+    });
+    const jb = await db.collection('jobs').findOne({ id: b.id });
+    expect(jb).toMatchObject({
+      fence: 0,
+      release_count: 0,
+      timeout_ms: 300000,
+      retry: { strategy: 'fixed', base_delay_seconds: 30, max_delay_seconds: 3600, max_attempts: 5 },
+    });
+  });
+
+  it('requeues claimed jobs', async () => {
+    const { queue } = await makeOrgProjectQueue(db);
+    const job = await makeJob(db, queue.id, { status: 'claimed', claimed_by: 'w1', claimed_at: new Date() });
+    const report = await runMigrations(db);
+    expect(report.claimedRequeued).toBe(1);
+    expect(await db.collection('jobs').findOne({ id: job.id })).toMatchObject({
+      status: 'queued',
+      claimed_by: null,
+    });
+  });
+
+  it('expires running leases', async () => {
+    const { queue } = await makeOrgProjectQueue(db);
+    const job = await makeJob(db, queue.id, { status: 'running', started_at: new Date() });
+    const report = await runMigrations(db);
+    expect(report.runningLeasesExpired).toBe(1);
+    const after = await db.collection('jobs').findOne({ id: job.id });
+    expect(after?.lease_expires_at).toBeInstanceOf(Date);
+    expect(after!.lease_expires_at.getTime()).toBeLessThanOrEqual(Date.now() + 1000);
+  });
+
+  it('queue backfill', async () => {
+    const { queue } = await makeOrgProjectQueue(db);
+    await makeJob(db, queue.id, { status: 'running' });
+    await makeJob(db, queue.id, { status: 'running' });
+    await makeJob(db, queue.id, { status: 'queued' });
+    await runMigrations(db);
+    expect(await db.collection('queues').findOne({ id: queue.id })).toMatchObject({
+      running_count: 2,
+      rate_limit: null,
+      default_timeout_seconds: 300,
+    });
+  });
+
+  it('project key reset (spec 6.8)', async () => {
+    // Two projects: unsetting api_key while the unique index existed would collide on null.
+    const one = await makeOrgProjectQueue(db);
+    await makeOrgProjectQueue(db);
+    await db.collection('projects').createIndex({ api_key: 1 }, { unique: true });
+    await runMigrations(db);
+
+    expect(await db.collection('projects').countDocuments({ api_key: { $exists: true } })).toBe(0);
+    expect(await indexByKey('projects', { api_key: 1 })).toBeUndefined();
+    const hashIx = await indexByKey('projects', { api_key_hash: 1 });
+    expect(hashIx?.unique).toBe(true);
+    expect(hashIx?.partialFilterExpression).toEqual({ api_key_hash: { $type: 'string' } });
+    expect(await db.collection('projects').findOne({ id: one.project.id })).not.toHaveProperty('api_key');
+  });
+
+  it('is idempotent', async () => {
+    const { queue } = await makeOrgProjectQueue(db);
+    await makeJob(db, queue.id, { status: 'running' });
+    await makeJob(db, queue.id, { status: 'claimed' });
+    await makeJob(db, queue.id, { idempotency_key: 'dup' });
+    await makeJob(db, queue.id, { idempotency_key: 'dup' });
+
+    await runMigrations(db);
+    const snapshot = async () => ({
+      jobs: await db.collection('jobs').find({}, { projection: { _id: 0 } }).sort({ id: 1 }).toArray(),
+      queues: await db.collection('queues').find({}, { projection: { _id: 0 } }).toArray(),
+      projects: await db.collection('projects').find({}, { projection: { _id: 0 } }).toArray(),
+    });
+    const first = await snapshot();
+    const second = await runMigrations(db);
+    expect(second).toEqual({ duplicatesCleared: 0, jobsBackfilled: 0, claimedRequeued: 0, runningLeasesExpired: 0 });
+    expect(await snapshot()).toEqual(first);
+  });
+
+  it('writes meta.schema_version = 2', async () => {
+    expect(SCHEMA_VERSION).toBe(2);
+    await expect(assertSchemaVersion(db)).rejects.toThrow(
+      'Database schema is v1; run "npm run migrate" (requires all v1 workers stopped)'
+    );
+    await runMigrations(db);
+    await expect(assertSchemaVersion(db)).resolves.toBeUndefined();
+    expect(await db.collection('meta').findOne({ key: 'schema_version' })).toMatchObject({ value: 2 });
+  });
+});

@@ -7,7 +7,7 @@ import { getHandler } from './jobs/handlers';
 import { config, loadConfigOrExit } from './config';
 import { computeRetryDelaySeconds, hasExhaustedRetries } from './jobs/retryPolicy';
 import { RetrySnapshot } from './types';
-import { DEFAULT_RETRY, buildJobDoc, resolveQueueDefaults, resolveTimeoutMs } from './core/jobDoc';
+import { DEFAULT_RETRY, buildJobDoc, resolveQueueDefaults, resolveJobTimeoutMs } from './core/jobDoc';
 
 dotenv.config();
 loadConfigOrExit();
@@ -322,10 +322,12 @@ async function runScheduler() {
           priority: 0,
           runAt: jobNow,
           retry: defaults.retry,
-          timeoutMs:
-            template.job_type === 'http' && template.payload?.timeout_seconds
-              ? resolveTimeoutMs(undefined, template.payload.timeout_seconds)
-              : defaults.timeoutMs,
+          timeoutMs: resolveJobTimeoutMs(
+            template.job_type as string,
+            template.payload,
+            undefined,
+            defaults.queueDefaultTimeoutSec
+          ),
           scheduledJobId: template.id as string,
         });
         await db.collection('jobs').insertOne(jobDoc);

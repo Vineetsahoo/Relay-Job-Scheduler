@@ -22,15 +22,26 @@ export function resolveTimeoutMs(
   payloadTimeoutSec?: number,
   queueDefaultSec?: number
 ): number {
-  const sec = reqTimeoutSec ?? payloadTimeoutSec ?? queueDefaultSec ?? DEFAULT_TIMEOUT_SEC;
+  const valid = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
+  const sec = [reqTimeoutSec, payloadTimeoutSec, queueDefaultSec].find(valid) ?? DEFAULT_TIMEOUT_SEC;
   return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.round(sec * 1000)));
+}
+
+/** Applies the precedence for a job: payload.timeout_seconds counts only for http jobs. */
+export function resolveJobTimeoutMs(
+  type: string,
+  payload: Record<string, any> | undefined,
+  requestSec?: number,
+  queueDefaultSec?: number
+): number {
+  return resolveTimeoutMs(requestSec, type === 'http' ? payload?.timeout_seconds : undefined, queueDefaultSec);
 }
 
 /** Reads the queue's retry policy, timeout default and priority, with fallbacks. */
 export async function resolveQueueDefaults(
   db: Db,
   queueId: string
-): Promise<{ retry: RetrySnapshot; timeoutMs: number; priority: number }> {
+): Promise<{ retry: RetrySnapshot; timeoutMs: number; queueDefaultTimeoutSec: number | undefined; priority: number }> {
   const queue = await db.collection('queues').findOne({ id: queueId });
   let retry: RetrySnapshot = { ...DEFAULT_RETRY };
 
@@ -49,6 +60,7 @@ export async function resolveQueueDefaults(
   return {
     retry,
     timeoutMs: resolveTimeoutMs(undefined, undefined, queue?.default_timeout_seconds),
+    queueDefaultTimeoutSec: queue?.default_timeout_seconds,
     priority: queue?.priority ?? 0,
   };
 }

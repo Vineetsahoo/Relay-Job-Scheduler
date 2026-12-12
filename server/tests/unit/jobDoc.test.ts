@@ -1,4 +1,4 @@
-import { buildJobDoc, resolveTimeoutMs, DEFAULT_RETRY } from '../../src/core/jobDoc';
+import { buildJobDoc, resolveTimeoutMs, resolveJobTimeoutMs, DEFAULT_RETRY } from '../../src/core/jobDoc';
 import { RetrySnapshot } from '../../src/types';
 
 const baseInput = () => ({
@@ -60,5 +60,26 @@ describe('resolveTimeoutMs', () => {
   it('clamps to 1000..900000', () => {
     expect(resolveTimeoutMs(2000)).toBe(900000);
     expect(resolveTimeoutMs(0.5)).toBe(1000);
+  });
+});
+
+describe('resolveTimeoutMs with invalid inputs', () => {
+  it('treats non-finite-positive values as absent', () => {
+    expect(resolveTimeoutMs('abc' as any, undefined, 45)).toBe(45000);
+    expect(resolveTimeoutMs(0, 20, 30)).toBe(20000);
+    expect(resolveTimeoutMs(-5)).toBe(300000);
+    expect(resolveTimeoutMs(NaN, NaN, NaN)).toBe(300000);
+    expect(resolveTimeoutMs(true as any, Infinity as any, undefined)).toBe(300000);
+  });
+});
+
+describe('resolveJobTimeoutMs', () => {
+  it('uses payload timeout only for http jobs', () => {
+    expect(resolveJobTimeoutMs('http', { timeout_seconds: 20 }, undefined, 30)).toBe(20000);
+    expect(resolveJobTimeoutMs('noop', { timeout_seconds: 20 }, undefined, 30)).toBe(30000);
+  });
+  it('request value wins and bad payload values fall through', () => {
+    expect(resolveJobTimeoutMs('http', { timeout_seconds: 20 }, 10, 30)).toBe(10000);
+    expect(resolveJobTimeoutMs('http', { timeout_seconds: 'x' }, undefined, 30)).toBe(30000);
   });
 });

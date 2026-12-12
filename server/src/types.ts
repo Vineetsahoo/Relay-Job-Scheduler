@@ -1,3 +1,4 @@
+/** `claimed` is legacy: kept in the union for old rows, never written by v2. */
 export type JobStatus =
   | 'scheduled'
   | 'queued'
@@ -11,7 +12,6 @@ export type JobStatus =
 
 export type RetryStrategy = 'fixed' | 'linear' | 'exponential';
 
-/** `claimed` is legacy: kept in the union for old rows, never written by v2. */
 export type ExecutionStatus = 'running' | 'completed' | 'failed' | 'lost' | 'released';
 
 /** Retry policy copied onto each job at creation time. */

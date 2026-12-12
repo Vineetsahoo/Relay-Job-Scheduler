@@ -5,7 +5,7 @@ import parser from 'cron-parser';
 import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertQueueAccess } from './queues';
-import { buildJobDoc, resolveQueueDefaults, resolveTimeoutMs } from '../core/jobDoc';
+import { buildJobDoc, resolveQueueDefaults, resolveJobTimeoutMs } from '../core/jobDoc';
 import { getPageParams, paginatedResponse } from '../utils/pagination';
 
 const router = Router();
@@ -30,7 +30,7 @@ const baseJobFields = {
   payload: z.record(z.any()).default({}),
   priority: z.number().int().default(0),
   idempotency_key: z.string().max(255).optional(),
-  timeout_seconds: z.number().positive().max(900).optional(),
+  timeout_seconds: z.number().min(1).max(900).optional(),
 };
 
 // ----------------------------------------------------------------------------
@@ -63,7 +63,6 @@ router.post(
 
     const runAt = resolveRunAt(body.run_at, body.delay_seconds);
     const defaults = await resolveQueueDefaults(db, body.queue_id);
-    const queueTimeoutSec = defaults.timeoutMs / 1000;
     const job = buildJobDoc({
       queueId: body.queue_id,
       type: body.type,
@@ -72,11 +71,7 @@ router.post(
       idempotencyKey: body.idempotency_key,
       runAt,
       retry: defaults.retry,
-      timeoutMs: resolveTimeoutMs(
-        body.timeout_seconds,
-        body.type === 'http' ? body.payload.timeout_seconds : undefined,
-        queueTimeoutSec
-      ),
+      timeoutMs: resolveJobTimeoutMs(body.type, body.payload, body.timeout_seconds, defaults.queueDefaultTimeoutSec),
     });
 
     await db.collection('jobs').insertOne(job);
@@ -120,11 +115,7 @@ router.post(
         priority: j.priority,
         runAt: now,
         retry: defaults.retry,
-        timeoutMs: resolveTimeoutMs(
-          undefined,
-          j.type === 'http' ? j.payload.timeout_seconds : undefined,
-          defaults.timeoutMs / 1000
-        ),
+        timeoutMs: resolveJobTimeoutMs(j.type, j.payload, undefined, defaults.queueDefaultTimeoutSec),
         batchId,
       })
     );

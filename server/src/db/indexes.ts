@@ -149,6 +149,8 @@ async function ensureOne(db: Db, spec: IndexSpec): Promise<void> {
   const upToDate = existing.some((ix) => ix.name === name && optionSignature(ix) === wanted);
   if (upToDate) return;
 
+  // NOTE: drop-then-create leaves a brief window with no index. This is safe
+  // only because all v1 workers must be stopped before migrating (R2).
   // Same key pattern with different options (or a different name) makes
   // createIndex fail with 85/86, so drop the stale index(es) first.
   for (const ix of existing) await dropIndexIfExists(db, spec.collection, ix.name);

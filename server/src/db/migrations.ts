@@ -38,6 +38,7 @@ export async function assertSchemaVersion(db: Db): Promise<void> {
  */
 async function clearDuplicateIdempotencyKeys(db: Db): Promise<number> {
   const jobs = db.collection('jobs');
+  // Only ids are collected per group (a huge group must not hit the 16MB doc limit).
   const groups = await jobs
     .aggregate(
       [
@@ -46,7 +47,7 @@ async function clearDuplicateIdempotencyKeys(db: Db): Promise<number> {
           $group: {
             _id: { q: '$queue_id', k: '$idempotency_key' },
             n: { $sum: 1 },
-            docs: { $push: { id: '$id', created_at: '$created_at' } },
+            ids: { $push: '$id' },
           },
         },
         { $match: { n: { $gt: 1 } } },
@@ -57,12 +58,12 @@ async function clearDuplicateIdempotencyKeys(db: Db): Promise<number> {
 
   let cleared = 0;
   for (const g of groups) {
-    const docs = (g.docs as { id: string; created_at?: Date }[]).slice().sort((a, b) => {
-      const ta = a.created_at ? new Date(a.created_at).getTime() : 0;
-      const tb = b.created_at ? new Date(b.created_at).getTime() : 0;
-      return ta - tb || String(a.id).localeCompare(String(b.id));
-    });
-    const newer = docs.slice(1).map((d) => d.id);
+    // Oldest first; the oldest keeps its key.
+    const ordered = await jobs
+      .find({ queue_id: g._id.q, idempotency_key: g._id.k }, { projection: { id: 1, created_at: 1 } })
+      .sort({ created_at: 1, id: 1 })
+      .toArray();
+    const newer = ordered.slice(1).map((d) => d.id);
     const res = await jobs.updateMany(
       { id: { $in: newer }, queue_id: g._id.q, idempotency_key: g._id.k },
       { $set: { idempotency_key: null } }
@@ -159,6 +160,8 @@ export async function runMigrations(db: Db): Promise<MigrationReport> {
   // Must precede the unique idempotency index build.
   report.duplicatesCleared = await clearDuplicateIdempotencyKeys(db);
   await resetProjectKeys(db);
+  // v1 claim index (superseded by the priority-first one in ensureIndexes).
+  await dropIndexIfExists(db, 'jobs', 'queue_id_1_status_1_run_at_1_priority_-1');
   await ensureIndexes(db);
 
   report.jobsBackfilled = await backfillJobs(db);

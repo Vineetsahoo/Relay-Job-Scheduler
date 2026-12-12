@@ -1,7 +1,7 @@
 import { Db } from 'mongodb';
 import { startTestDb, stopTestDb } from '../helpers/db';
 import { makeOrgProjectQueue, makeJob } from '../helpers/factories';
-import { ensureIndexes } from '../../src/db/indexes';
+import { ensureIndexes, INDEX_SPECS } from '../../src/db/indexes';
 import { runMigrations, assertSchemaVersion, SCHEMA_VERSION } from '../../src/db/migrations';
 
 describe('indexes and migrations', () => {
@@ -40,6 +40,32 @@ describe('indexes and migrations', () => {
     const ix = await indexByKey('jobs', idempotencyKey);
     expect(ix?.unique).toBe(true);
     expect(ix?.partialFilterExpression).toEqual({ idempotency_key: { $type: 'string' } });
+  });
+
+  it('drops the stale v1 claim index', async () => {
+    await db.collection('jobs').createIndex(
+      { queue_id: 1, status: 1, run_at: 1, priority: -1 },
+      { partialFilterExpression: { status: { $in: ['queued', 'retrying'] } } }
+    );
+    await runMigrations(db);
+    expect(await indexByKey('jobs', { queue_id: 1, status: 1, run_at: 1, priority: -1 })).toBeUndefined();
+    expect(await indexByKey('jobs', { queue_id: 1, status: 1, priority: -1, run_at: 1 })).toBeDefined();
+  });
+
+  it('creates TTL and partial-filter indexes exactly as declared', async () => {
+    await ensureIndexes(db);
+    const checked = INDEX_SPECS.filter(
+      (s) => s.options?.expireAfterSeconds !== undefined || s.options?.partialFilterExpression
+    );
+    expect(checked.length).toBeGreaterThan(0);
+    for (const spec of checked) {
+      const ix = await indexByKey(spec.collection, spec.key as Record<string, number>);
+      expect(ix).toBeDefined();
+      expect(ix?.expireAfterSeconds).toBe(spec.options?.expireAfterSeconds);
+      expect(ix?.partialFilterExpression).toEqual(spec.options?.partialFilterExpression);
+    }
+    expect((await indexByKey('worker_heartbeats', { created_at: 1 }))?.expireAfterSeconds).toBe(86400);
+    expect((await indexByKey('rate_windows', { expires_at: 1 }))?.expireAfterSeconds).toBe(0);
   });
 
   it('clears duplicate idempotency keys before building the unique index', async () => {

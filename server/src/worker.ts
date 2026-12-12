@@ -5,7 +5,9 @@ import parser from 'cron-parser';
 import { connectDb, getDb, closeDb } from './db/client';
 import { getHandler } from './jobs/handlers';
 import { config, loadConfigOrExit } from './config';
-import { computeRetryDelaySeconds, hasExhaustedRetries, RetryPolicyConfig } from './jobs/retryPolicy';
+import { computeRetryDelaySeconds, hasExhaustedRetries } from './jobs/retryPolicy';
+import { RetrySnapshot } from './types';
+import { DEFAULT_RETRY, buildJobDoc, resolveQueueDefaults, resolveTimeoutMs } from './core/jobDoc';
 
 dotenv.config();
 loadConfigOrExit();
@@ -16,12 +18,7 @@ const POLL_INTERVAL_MS = config.pollIntervalMs;
 const HEARTBEAT_INTERVAL_MS = config.heartbeatIntervalMs;
 const SCHEDULER_INTERVAL_MS = 15000;
 const DEFAULT_JOB_TIMEOUT_MS = 5 * 60 * 1000;
-const DEFAULT_RETRY_POLICY: RetryPolicyConfig = {
-  strategy: 'fixed',
-  baseDelaySeconds: 30,
-  maxDelaySeconds: 3600,
-  maxAttempts: 5,
-};
+const DEFAULT_RETRY_POLICY: RetrySnapshot = DEFAULT_RETRY;
 
 let workerId: string;
 let activeJobs = 0;
@@ -143,7 +140,7 @@ async function pollAndClaim() {
   }
 }
 
-async function getRetryPolicyForQueue(queueId: string): Promise<RetryPolicyConfig> {
+async function getRetryPolicyForQueue(queueId: string): Promise<RetrySnapshot> {
   const db = getDb();
   const queue = await db.collection('queues').findOne({ id: queueId });
   if (!queue || !queue.retry_policy_id) return DEFAULT_RETRY_POLICY;
@@ -153,9 +150,9 @@ async function getRetryPolicyForQueue(queueId: string): Promise<RetryPolicyConfi
 
   return {
     strategy: policy.strategy as any,
-    baseDelaySeconds: policy.base_delay_seconds as number,
-    maxDelaySeconds: policy.max_delay_seconds as number,
-    maxAttempts: policy.max_attempts as number,
+    base_delay_seconds: policy.base_delay_seconds as number,
+    max_delay_seconds: policy.max_delay_seconds as number,
+    max_attempts: policy.max_attempts as number,
   };
 }
 
@@ -296,7 +293,7 @@ async function executeJob(job: any) {
       await log(
         job.id,
         executionId,
-        `Will retry in ${delaySeconds}s (attempt ${attemptNumber + 1}/${policy.maxAttempts})`
+        `Will retry in ${delaySeconds}s (attempt ${attemptNumber + 1}/${policy.max_attempts})`
       );
     }
   }
@@ -316,31 +313,22 @@ async function runScheduler() {
 
     for (const template of dueTemplates) {
       try {
-        const jobId = uuidv4();
+        const defaults = await resolveQueueDefaults(db, template.queue_id as string);
         const jobNow = new Date();
-
-        await db.collection('jobs').insertOne({
-          id: jobId,
-          queue_id: template.queue_id,
-          scheduled_job_id: template.id,
-          batch_id: null,
-          idempotency_key: null,
-          type: template.job_type,
+        const jobDoc = buildJobDoc({
+          queueId: template.queue_id as string,
+          type: template.job_type as string,
           payload: template.payload,
           priority: 0,
-          status: 'queued',
-          run_at: jobNow,
-          attempt_count: 0,
-          max_attempts: 5,
-          claimed_by: null,
-          claimed_at: null,
-          started_at: null,
-          completed_at: null,
-          result: null,
-          error: null,
-          created_at: jobNow,
-          updated_at: jobNow,
+          runAt: jobNow,
+          retry: defaults.retry,
+          timeoutMs:
+            template.job_type === 'http' && template.payload?.timeout_seconds
+              ? resolveTimeoutMs(undefined, template.payload.timeout_seconds)
+              : defaults.timeoutMs,
+          scheduledJobId: template.id as string,
         });
+        await db.collection('jobs').insertOne(jobDoc);
 
         const next = parser.parseExpression(template.cron_expression as string, { utc: true }).next().toDate();
 

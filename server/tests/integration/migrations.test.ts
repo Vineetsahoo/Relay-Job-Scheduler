@@ -9,7 +9,7 @@ describe('indexes and migrations', () => {
 
   beforeAll(async () => {
     db = await startTestDb();
-  });
+  }, 120000); // cold mongod download can exceed the 30s default
   afterAll(async () => {
     await stopTestDb();
   });

@@ -68,7 +68,12 @@ export interface QueueDoc {
   refilled_at?: Date;
 }
 
-export type ClaimedJob = JobDoc & { status: 'running'; fence: number; reservation_id: string };
+export type ClaimedJob = JobDoc & {
+  status: 'running';
+  fence: number;
+  reservation_id: string;
+  execution_id: string;
+};
 
 export interface AuthedUser {
   id: string;

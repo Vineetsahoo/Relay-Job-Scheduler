@@ -1,0 +1,125 @@
+import { Db } from 'mongodb';
+import { startTestDb, resetDb, stopTestDb } from '../helpers/db';
+import { makeOrgProjectQueue, makeJob } from '../helpers/factories';
+import { reserveSlot } from '../../src/core/slots';
+import { claimJob } from '../../src/core/claim';
+
+describe('claimJob', () => {
+  let db: Db;
+
+  beforeAll(async () => {
+    db = await startTestDb();
+  }, 120000);
+  afterAll(async () => {
+    await stopTestDb();
+  });
+  beforeEach(async () => {
+    await resetDb(db);
+  });
+
+  const past = (ms = 1000) => new Date(Date.now() - ms);
+
+  async function claim(queueId: string, workerId = 'w1') {
+    const reservation = await reserveSlot(db, queueId, workerId);
+    if (!reservation) return null;
+    return claimJob(db, queueId, workerId, reservation);
+  }
+
+  async function newQueue(overrides: Record<string, unknown> = {}) {
+    const { queue } = await makeOrgProjectQueue(db, { queue: { running_count: 0, ...overrides } });
+    return queue;
+  }
+
+  it('claims a scheduled job once run_at has passed (B1)', async () => {
+    const queue = await newQueue();
+    const job = await makeJob(db, queue.id, { status: 'scheduled', run_at: past() });
+    const claimed = await claim(queue.id);
+    expect(claimed?.id).toBe(job.id);
+    expect(claimed?.status).toBe('running');
+    expect(claimed?.lease_owner).toBe('w1');
+    expect(claimed?.reservation_id).toEqual(expect.any(String));
+    const exec = await db.collection('job_executions').findOne({ id: claimed?.execution_id });
+    expect(exec).toMatchObject({
+      job_id: job.id,
+      worker_id: 'w1',
+      attempt_number: 1,
+      fence: 1,
+      status: 'running',
+    });
+    const reservation = await db
+      .collection('queue_slot_reservations')
+      .findOne({ id: claimed?.reservation_id });
+    expect(reservation?.job_id).toBe(job.id);
+  });
+
+  it('does not claim a scheduled job whose run_at is in the future', async () => {
+    const queue = await newQueue();
+    await makeJob(db, queue.id, { status: 'scheduled', run_at: new Date(Date.now() + 3_600_000) });
+    const res = await claimJob(db, queue.id, 'w1', 'no-such-reservation');
+    expect(res).toBeNull();
+  });
+
+  it('increments fence on each claim and numbers attempts', async () => {
+    const queue = await newQueue();
+    const job = await makeJob(db, queue.id, { run_at: past() });
+    const first = await claim(queue.id);
+    expect(first?.fence).toBe(1);
+
+    await db
+      .collection('jobs')
+      .updateOne({ id: job.id }, { $set: { status: 'queued', attempt_count: 1 } });
+    const second = await claim(queue.id);
+    expect(second?.fence).toBe(2);
+    const exec = await db.collection('job_executions').findOne({ id: second?.execution_id });
+    expect(exec?.attempt_number).toBe(2);
+    expect(exec?.fence).toBe(2);
+  });
+
+  it('sets lease_expires_at to roughly now + timeout_ms + 30000', async () => {
+    const queue = await newQueue();
+    await makeJob(db, queue.id, { run_at: past(), timeout_ms: 60_000 });
+    const before = Date.now();
+    const claimed = await claim(queue.id);
+    const expected = before + 60_000 + 30_000;
+    expect(Math.abs((claimed!.lease_expires_at as Date).getTime() - expected)).toBeLessThan(2000);
+  });
+
+  it('20 concurrent claimers on 5 jobs claim each job exactly once', async () => {
+    const queue = await newQueue({ concurrency_limit: 50 });
+    for (let i = 0; i < 5; i++) await makeJob(db, queue.id, { run_at: past() });
+    const results = await Promise.all(
+      Array.from({ length: 20 }, (_, i) => claim(queue.id, `worker-${i}`))
+    );
+    const ids = results.filter((r) => r !== null).map((r) => r!.id);
+    expect(ids).toHaveLength(5);
+    expect(new Set(ids).size).toBe(5);
+    const stillRunning = await db.collection('jobs').countDocuments({ status: 'running' });
+    expect(stillRunning).toBe(5);
+  });
+
+  it('orders by priority, then run_at', async () => {
+    const queue = await newQueue({ concurrency_limit: 10 });
+    const lowOld = await makeJob(db, queue.id, { priority: 0, run_at: past(5000) });
+    const highNew = await makeJob(db, queue.id, { priority: 5, run_at: past(1000) });
+    const highOld = await makeJob(db, queue.id, { priority: 5, run_at: past(3000) });
+    const order = [];
+    for (let i = 0; i < 3; i++) order.push((await claim(queue.id))?.id);
+    expect(order).toEqual([highOld.id, highNew.id, lowOld.id]);
+  });
+
+  it('puts the job back without consuming an attempt when the reservation is gone', async () => {
+    const queue = await newQueue();
+    const job = await makeJob(db, queue.id, { run_at: past() });
+    const res = await claimJob(db, queue.id, 'w1', 'vanished-reservation');
+    expect(res).toBeNull();
+    const after = await db.collection('jobs').findOne({ id: job.id });
+    expect(after).toMatchObject({
+      status: 'queued',
+      lease_owner: null,
+      lease_expires_at: null,
+      attempt_count: 0,
+      fence: 1,
+    });
+    expect(await db.collection('job_executions').countDocuments({ job_id: job.id })).toBe(0);
+  });
+});

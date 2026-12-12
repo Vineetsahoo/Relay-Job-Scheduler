@@ -2,6 +2,7 @@ import { Db } from 'mongodb';
 import { v4 as uuidv4 } from 'uuid';
 import { ClaimedJob } from '../types';
 import { attachReservation } from './slots';
+import { LEASE_GRACE_MS, DEFAULT_TIMEOUT_MS } from './constants';
 
 /**
  * Fenced lease claim (spec 6.1, 6.2, B1, R7).
@@ -25,9 +26,6 @@ import { attachReservation } from './slots';
  * safe even if the reservation is already gone, because returnSlot only
  * decrements when it actually deletes a document.
  */
-
-const LEASE_GRACE_MS = 30_000;
-const DEFAULT_TIMEOUT_MS = 300_000;
 
 export async function claimJob(
   db: Db,

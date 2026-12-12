@@ -107,11 +107,12 @@ export async function returnSlot(db: Db, queueId: string, reservationId: string)
  * Releases the slot held by a job. Call only after a fenced transition out of
  * `running` has matched. Safe to call more than once.
  */
-export async function releaseSlotForJob(db: Db, queueId: string, jobId: string): Promise<void> {
+export async function releaseSlotForJob(db: Db, queueId: string, jobId: string): Promise<boolean> {
   const deleted = await db
     .collection('queue_slot_reservations')
     .findOneAndDelete({ job_id: jobId, queue_id: queueId }, { includeResultMetadata: false });
   if (deleted) await decrement(db, queueId);
+  return !!deleted;
 }
 
 async function decrement(db: Db, queueId: string): Promise<void> {

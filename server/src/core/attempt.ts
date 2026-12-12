@@ -129,17 +129,20 @@ export async function finishAttempt(
     .updateOne({ id: job.id, fence: job.fence, status: 'running' }, [{ $set: set }]);
   if (res.matchedCount !== 1) return 'fenced_out';
 
-  await db.collection('job_executions').updateOne({ id: job.execution_id, status: 'running' }, [
-    {
-      $set: {
-        status: execStatus,
-        finished_at: '$$NOW',
-        duration_ms: { $dateDiff: { startDate: '$started_at', endDate: '$$NOW', unit: 'millisecond' } },
-        error: lit(execError),
-        http_status: lit(httpStatus ?? null),
+  // Reaped docs may have no execution (e.g. the claimer died before inserting it).
+  if (job.execution_id) {
+    await db.collection('job_executions').updateOne({ id: job.execution_id, status: 'running' }, [
+      {
+        $set: {
+          status: execStatus,
+          finished_at: '$$NOW',
+          duration_ms: { $dateDiff: { startDate: '$started_at', endDate: '$$NOW', unit: 'millisecond' } },
+          error: lit(execError),
+          http_status: lit(httpStatus ?? null),
+        },
       },
-    },
-  ]);
+    ]);
+  }
   if (dead) {
     // Before the slot release, and keyed deterministically: a replay upserts the same entry.
     const id = uuidv5(`${job.id}:${job.fence}`, DLQ_NAMESPACE);
@@ -165,7 +168,7 @@ export async function finishAttempt(
   await db.collection('job_logs').insertOne({
     id: uuidv4(),
     job_id: job.id,
-    execution_id: job.execution_id,
+    execution_id: job.execution_id ?? null,
     level,
     message,
     created_at: new Date(),

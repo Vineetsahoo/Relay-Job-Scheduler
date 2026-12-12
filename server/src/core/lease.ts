@@ -1,5 +1,6 @@
 import { Db } from 'mongodb';
 import { ClaimedJob } from '../types';
+import { LEASE_GRACE_MS, DEFAULT_TIMEOUT_MS } from './constants';
 
 /**
  * Fenced lease renewal (spec 6.2, R6, R7).
@@ -17,8 +18,6 @@ import { ClaimedJob } from '../types';
  *     expiring (or a fenced_out answer) ends the attempt.
  */
 
-const LEASE_GRACE_MS = 30_000;
-const DEFAULT_TIMEOUT_MS = 300_000;
 const MAX_RENEW_INTERVAL_MS = 5_000;
 
 export async function renewLease(db: Db, job: ClaimedJob): Promise<'renewed' | 'fenced_out'> {

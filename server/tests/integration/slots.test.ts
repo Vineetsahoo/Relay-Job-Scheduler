@@ -25,7 +25,7 @@ describe('queue slots', () => {
     const { queue } = await makeOrgProjectQueue(db, {
       queue: { running_count: 0, ...overrides },
     });
-    for (let i = 0; i < jobs; i++) await makeJob(db, queue.id);
+    for (let i = 0; i < jobs; i++) await makeJob(db, queue.id, { run_at: new Date(Date.now() - 1000) });
     return queue;
   }
 
@@ -34,7 +34,9 @@ describe('queue slots', () => {
     const results = await Promise.all(
       Array.from({ length: 10 }, (_, i) => reserveSlot(db, queue.id, `worker-${i}`))
     );
-    expect(results.filter((r) => r !== null)).toHaveLength(2);
+    const granted = results.filter((r) => r !== null);
+    expect(granted).toHaveLength(2);
+    expect(new Set(granted).size).toBe(2);
     expect(await runningCount(queue.id)).toBe(2);
     expect(await reservations(queue.id)).toBe(2);
   });
@@ -68,7 +70,8 @@ describe('queue slots', () => {
   it('attachReservation sets job_id', async () => {
     const queue = await setup();
     const id = (await reserveSlot(db, queue.id, 'w1'))!;
-    await attachReservation(db, id, 'job-1');
+    expect(await attachReservation(db, id, 'job-1')).toBe(true);
+    expect(await attachReservation(db, 'missing', 'job-2')).toBe(false);
     const doc = await db.collection('queue_slot_reservations').findOne({ id });
     expect(doc?.job_id).toBe('job-1');
   });
@@ -80,6 +83,14 @@ describe('queue slots', () => {
     expect(await runningCount(queue.id)).toBe(2);
     await returnSlot(db, queue.id, a);
     await returnSlot(db, queue.id, a);
+    expect(await runningCount(queue.id)).toBe(1);
+    expect(await reservations(queue.id)).toBe(1);
+  });
+
+  it('returnSlot with a wrong queueId decrements nothing', async () => {
+    const queue = await setup();
+    const id = (await reserveSlot(db, queue.id, 'w1'))!;
+    await returnSlot(db, 'other-queue', id);
     expect(await runningCount(queue.id)).toBe(1);
     expect(await reservations(queue.id)).toBe(1);
   });

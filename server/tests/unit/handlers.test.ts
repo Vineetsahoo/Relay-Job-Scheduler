@@ -1,4 +1,4 @@
-import { getHandler } from '../src/jobs/handlers';
+import { getHandler } from '../../src/jobs/handlers';
 
 function makeContext(payload: Record<string, any> = {}) {
   const logs: string[] = [];

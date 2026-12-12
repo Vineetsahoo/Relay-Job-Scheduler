@@ -13,6 +13,9 @@ dotenv.config();
 import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
 import { connectDb, getDb } from './db/client';
+import { loadConfigOrExit } from './config';
+
+loadConfigOrExit();
 
 // ── CLI flag ──────────────────────────────────────────────────────────────────
 const FORCE = process.argv.includes('--force');

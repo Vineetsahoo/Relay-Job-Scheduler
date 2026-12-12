@@ -12,8 +12,10 @@ import dashboardRoutes from './routes/dashboard';
 import { requireAuth } from './middleware/auth';
 import { errorHandler } from './middleware/errors';
 import { connectDb } from './db/client';
+import { config, loadConfigOrExit } from './config';
 
 dotenv.config();
+loadConfigOrExit();
 
 const app = express();
 app.use(cors());
@@ -48,7 +50,7 @@ app.use('/api/dashboard', requireAuth, dashboardRoutes);
 app.use((req, res) => res.status(404).json({ error: 'Not found' }));
 app.use(errorHandler);
 
-const PORT = process.env.PORT || 4000;
+const PORT = config.port;
 
 connectDb()
   .then(() => {

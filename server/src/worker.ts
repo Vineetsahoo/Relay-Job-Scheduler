@@ -4,14 +4,16 @@ import { v4 as uuidv4 } from 'uuid';
 import parser from 'cron-parser';
 import { connectDb, getDb, closeDb } from './db/client';
 import { getHandler } from './jobs/handlers';
+import { config, loadConfigOrExit } from './config';
 import { computeRetryDelaySeconds, hasExhaustedRetries, RetryPolicyConfig } from './jobs/retryPolicy';
 
 dotenv.config();
+loadConfigOrExit();
 
-const WORKER_NAME = process.env.WORKER_NAME || `worker-${os.hostname()}-${process.pid}`;
-const CONCURRENCY = parseInt(process.env.WORKER_CONCURRENCY || '5', 10);
-const POLL_INTERVAL_MS = parseInt(process.env.POLL_INTERVAL_MS || '2000', 10);
-const HEARTBEAT_INTERVAL_MS = parseInt(process.env.HEARTBEAT_INTERVAL_MS || '5000', 10);
+const WORKER_NAME = config.workerName;
+const CONCURRENCY = config.concurrency;
+const POLL_INTERVAL_MS = config.pollIntervalMs;
+const HEARTBEAT_INTERVAL_MS = config.heartbeatIntervalMs;
 const SCHEDULER_INTERVAL_MS = 15000;
 const DEFAULT_JOB_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_RETRY_POLICY: RetryPolicyConfig = {

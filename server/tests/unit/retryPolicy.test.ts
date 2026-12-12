@@ -1,4 +1,4 @@
-import { computeRetryDelaySeconds, hasExhaustedRetries, RetryPolicyConfig } from '../src/jobs/retryPolicy';
+import { computeRetryDelaySeconds, hasExhaustedRetries, RetryPolicyConfig } from '../../src/jobs/retryPolicy';
 
 describe('computeRetryDelaySeconds', () => {
   const base: RetryPolicyConfig = {

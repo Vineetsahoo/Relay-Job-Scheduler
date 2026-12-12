@@ -38,7 +38,7 @@ describe('reaper', () => {
     db.collection('jobs').updateOne({ id }, { $set: { lease_expires_at: new Date(Date.now() - 60_000) } });
   const runningCount = async (qid: string) => (await db.collection('queues').findOne({ id: qid }))!.running_count;
   const newQueue = async () =>
-    (await makeOrgProjectQueue(db, { queue: { running_count: 0, concurrency_limit: 20 } })).queue;
+    (await makeOrgProjectQueue(db, { queue: { running_count: 0, concurrency_limit: 100 } })).queue;
 
   it('reaps an expired lease and requeues as retrying with attempt counted', async () => {
     const queue = await newQueue();

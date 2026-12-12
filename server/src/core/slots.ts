@@ -1,0 +1,105 @@
+import { Db } from 'mongodb';
+import { v4 as uuidv4 } from 'uuid';
+
+/**
+ * Atomic per-queue concurrency slots (spec 6.3, R1, R10).
+ *
+ * `queues.running_count` is a counter; each unit of it is backed by exactly
+ * one document in `queue_slot_reservations`. MongoDB has no multi-document
+ * transactions here, so every step is a single-document atomic operation and
+ * the whole design rests on one invariant:
+ *
+ *   The counter is decremented exactly once per reservation document deleted,
+ *   and only by the caller whose delete actually removed that document.
+ *
+ * A second release of the same slot deletes nothing and therefore
+ * decrements nothing, so double releases are harmless. All time comparisons
+ * use the database clock ($$NOW), never the worker clock (R7).
+ */
+
+const RUNNABLE_STATUSES = ['queued', 'scheduled', 'retrying'];
+
+/**
+ * Cheap probe (R10), then a conditional increment, then the reservation doc.
+ * Returns the reservation id, or null when there is no runnable job, the
+ * queue is paused, or it is at its concurrency limit.
+ */
+export async function reserveSlot(db: Db, queueId: string, workerId: string): Promise<string | null> {
+  const runnable = await db.collection('jobs').findOne(
+    {
+      queue_id: queueId,
+      status: { $in: RUNNABLE_STATUSES },
+      $expr: { $lte: ['$run_at', '$$NOW'] },
+    },
+    { projection: { _id: 1 } }
+  );
+  if (!runnable) return null;
+
+  const bumped = await db.collection('queues').updateOne(
+    {
+      id: queueId,
+      is_paused: false,
+      $expr: { $lt: ['$running_count', '$concurrency_limit'] },
+    },
+    { $inc: { running_count: 1 } }
+  );
+  if (bumped.modifiedCount !== 1) return null;
+
+  const reservationId = uuidv4();
+  try {
+    // Pipeline-style upsert so reserved_at can use the database clock.
+    await db.collection('queue_slot_reservations').updateOne(
+      { id: reservationId },
+      [
+        {
+          $set: {
+            id: { $literal: reservationId },
+            queue_id: { $literal: queueId },
+            worker_id: { $literal: workerId },
+            job_id: null,
+            reserved_at: '$$NOW',
+          },
+        },
+      ],
+      { upsert: true }
+    );
+  } catch (err) {
+    // No reservation doc exists, so nobody else will ever decrement for it.
+    await db
+      .collection('queues')
+      .updateOne({ id: queueId }, { $inc: { running_count: -1 } })
+      .catch(() => undefined);
+    throw err;
+  }
+  return reservationId;
+}
+
+/** Ties a provisional reservation to the job that was claimed with it. */
+export async function attachReservation(db: Db, reservationId: string, jobId: string): Promise<void> {
+  await db
+    .collection('queue_slot_reservations')
+    .updateOne({ id: reservationId }, { $set: { job_id: jobId } });
+}
+
+/** Gives the slot back when no job was claimed. Safe to call more than once. */
+export async function returnSlot(db: Db, queueId: string, reservationId: string): Promise<void> {
+  const res = await db
+    .collection('queue_slot_reservations')
+    .deleteOne({ id: reservationId, queue_id: queueId });
+  if (res.deletedCount === 1) await decrement(db, queueId);
+}
+
+/**
+ * Releases the slot held by a job. Call only after a fenced transition out of
+ * `running` has matched. Safe to call more than once.
+ */
+export async function releaseSlotForJob(db: Db, queueId: string, jobId: string): Promise<void> {
+  const deleted = await db
+    .collection('queue_slot_reservations')
+    .findOneAndDelete({ job_id: jobId, queue_id: queueId }, { includeResultMetadata: false });
+  if (deleted) await decrement(db, queueId);
+}
+
+async function decrement(db: Db, queueId: string): Promise<void> {
+  await db.collection('queues').updateOne({ id: queueId }, { $inc: { running_count: -1 } });
+}

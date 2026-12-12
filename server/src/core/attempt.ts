@@ -1,5 +1,5 @@
 import { Db } from 'mongodb';
-import { v4 as uuidv4 } from 'uuid';
+import { v4 as uuidv4, v5 as uuidv5 } from 'uuid';
 import { ClaimedJob, ExecutionStatus } from '../types';
 import { computeRetryDelaySeconds, hasExhaustedRetries } from '../jobs/retryPolicy';
 import { releaseSlotForJob } from './slots';
@@ -34,6 +34,8 @@ export type AttemptOutcome =
   | { kind: 'lost' };
 
 const MAX_RELEASES = 3;
+// Namespace for deterministic DLQ entry ids (job id + fence), so replays upsert.
+const DLQ_NAMESPACE = '6f1c2f0e-3b7a-4c55-9d52-0a6e5d1b7c11';
 
 type Failed = Extract<AttemptOutcome, { kind: 'failed' }>;
 
@@ -96,8 +98,8 @@ export async function finishAttempt(
     const retry = job.retry;
     if (f.retryable && !hasExhaustedRetries(retry, attempt)) {
       const delaySeconds =
-        f.retryAfterSeconds !== undefined
-          ? Math.min(Math.max(0, f.retryAfterSeconds), retry.max_delay_seconds)
+        f.retryAfterSeconds !== undefined && Number.isFinite(f.retryAfterSeconds)
+          ? Math.min(Math.max(1, Math.round(f.retryAfterSeconds)), retry.max_delay_seconds)
           : computeRetryDelaySeconds(retry, attempt, opts.random);
       set = {
         ...common,
@@ -127,7 +129,7 @@ export async function finishAttempt(
     .updateOne({ id: job.id, fence: job.fence, status: 'running' }, [{ $set: set }]);
   if (res.matchedCount !== 1) return 'fenced_out';
 
-  await db.collection('job_executions').updateOne({ id: job.execution_id }, [
+  await db.collection('job_executions').updateOne({ id: job.execution_id, status: 'running' }, [
     {
       $set: {
         status: execStatus,
@@ -138,20 +140,28 @@ export async function finishAttempt(
       },
     },
   ]);
-  await releaseSlotForJob(db, job.queue_id, job.id);
   if (dead) {
-    await db.collection('dead_letter_entries').insertOne({
-      id: uuidv4(),
-      original_job_id: job.id,
-      queue_id: job.queue_id,
-      type: job.type,
-      payload: job.payload,
-      attempt_count: attempt,
-      last_error: dead.error,
-      reason: dead.reason,
-      moved_at: new Date(),
-    });
+    // Before the slot release, and keyed deterministically: a replay upserts the same entry.
+    const id = uuidv5(`${job.id}:${job.fence}`, DLQ_NAMESPACE);
+    await db.collection('dead_letter_entries').updateOne(
+      { id },
+      {
+        $setOnInsert: {
+          id,
+          original_job_id: job.id,
+          queue_id: job.queue_id,
+          type: job.type,
+          payload: job.payload,
+          attempt_count: attempt,
+          last_error: dead.error,
+          reason: dead.reason,
+          moved_at: new Date(),
+        },
+      },
+      { upsert: true }
+    );
   }
+  await releaseSlotForJob(db, job.queue_id, job.id);
   await db.collection('job_logs').insertOne({
     id: uuidv4(),
     job_id: job.id,

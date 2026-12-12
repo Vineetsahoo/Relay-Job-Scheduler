@@ -189,4 +189,48 @@ describe('finishAttempt', () => {
     await finishAttempt(db, claimed, { kind: 'failed', error: 'boom', retryable: true });
     expect((await getJob(job.id))!.status).toBe('retrying');
   });
+
+  it('retryAfterSeconds NaN falls back to the computed delay; 0 becomes 1s', async () => {
+    const a = await setup();
+    await finishAttempt(db, a.claimed, { kind: 'failed', error: 'x', retryable: true, retryAfterSeconds: NaN });
+    const ja = await getJob(a.job.id);
+    expect(ja!.run_at.getTime() - ja!.updated_at.getTime()).toBe(10_000);
+    const b = await setup();
+    await finishAttempt(db, b.claimed, { kind: 'failed', error: 'x', retryable: true, retryAfterSeconds: 0 });
+    const jb = await getJob(b.job.id);
+    expect(jb!.run_at.getTime() - jb!.updated_at.getTime()).toBe(1_000);
+  });
+
+  it('concurrent finishAttempt: exactly one applied, one fenced_out, side effects once', async () => {
+    const { queue, job, claimed } = await setup();
+    const out = { kind: 'failed' as const, error: 'nope', retryable: false };
+    const results = await Promise.all([finishAttempt(db, claimed, out), finishAttempt(db, claimed, out)]);
+    expect([...results].sort()).toEqual(['applied', 'fenced_out']);
+    expect(await runningCount(queue.id)).toBe(0);
+    expect(await db.collection('dead_letter_entries').countDocuments({ original_job_id: job.id })).toBe(1);
+    expect(await db.collection('job_logs').countDocuments({ job_id: job.id })).toBe(1);
+  });
+
+  it('released with release_count 2 is a normal release (boundary)', async () => {
+    const { job, claimed } = await setup({ release_count: 2 });
+    await finishAttempt(db, claimed, { kind: 'released' });
+    expect(await getJob(job.id)).toMatchObject({ status: 'queued', release_count: 3, attempt_count: 0 });
+  });
+
+  it('lost with attempts exhausted goes to dead_letter (attempts_exhausted)', async () => {
+    const { job, claimed } = await setup({ attempt_count: 2 });
+    await finishAttempt(db, claimed, { kind: 'lost' });
+    expect(await getJob(job.id)).toMatchObject({ status: 'dead_letter', error: 'lease expired (worker lost)' });
+    const entry = await db.collection('dead_letter_entries').findOne({ original_job_id: job.id });
+    expect(entry!.reason).toBe('attempts_exhausted');
+  });
+
+  it('exponential retry uses the injected random (jitter seam)', async () => {
+    const { job, claimed } = await setup({
+      retry: { strategy: 'exponential', base_delay_seconds: 10, max_delay_seconds: 1000, max_attempts: 5 },
+    });
+    await finishAttempt(db, claimed, { kind: 'failed', error: 'x', retryable: true }, { random: () => 1 });
+    const after = await getJob(job.id);
+    expect(after!.run_at.getTime() - after!.updated_at.getTime()).toBe(12_000); // 10 * 1.2
+  });
 });

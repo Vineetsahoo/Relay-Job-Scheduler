@@ -19,6 +19,11 @@ import { attachReservation } from './slots';
  * The caller must already hold a slot reservation. If that reservation has
  * vanished by the time the job is claimed, the job is put back with a fenced
  * update, without consuming an attempt, and null is returned.
+ *
+ * Reservation contract: whenever claimJob returns null OR throws, the caller
+ * still owns the reservation and must call returnSlot(reservationId). That is
+ * safe even if the reservation is already gone, because returnSlot only
+ * decrements when it actually deletes a document.
  */
 
 const LEASE_GRACE_MS = 30_000;
@@ -28,7 +33,8 @@ export async function claimJob(
   db: Db,
   queueId: string,
   workerId: string,
-  reservationId: string
+  reservationId: string,
+  deps: ClaimDeps = {}
 ): Promise<ClaimedJob | null> {
   const jobs = db.collection('jobs');
   const job = await jobs.findOneAndUpdate(
@@ -41,7 +47,7 @@ export async function claimJob(
       {
         $set: {
           status: 'running',
-          lease_owner: workerId,
+          lease_owner: { $literal: workerId },
           fence: { $add: [{ $ifNull: ['$fence', 0] }, 1] },
           lease_expires_at: {
             $add: ['$$NOW', { $ifNull: ['$timeout_ms', DEFAULT_TIMEOUT_MS] }, LEASE_GRACE_MS],
@@ -57,36 +63,77 @@ export async function claimJob(
 
   const attached = await attachReservation(db, reservationId, job.id);
   if (!attached) {
-    // Reservation is gone (reaped): hand the job back. Fenced so we only undo
-    // our own claim; the fence stays incremented and attempt_count untouched.
-    await jobs.updateOne({ id: job.id, fence: job.fence, status: 'running' }, [
-      {
-        $set: {
-          status: 'queued',
-          lease_owner: null,
-          lease_expires_at: null,
-          updated_at: '$$NOW',
-        },
-      },
-    ]);
+    await putBack(db, job.id, job.fence);
     return null;
   }
 
   const executionId = uuidv4();
-  await db.collection('job_executions').updateOne({ id: executionId }, [
-    {
-      $set: {
-        id: { $literal: executionId },
-        job_id: { $literal: job.id },
-        worker_id: { $literal: workerId },
-        attempt_number: { $literal: (job.attempt_count ?? 0) + 1 },
-        fence: { $literal: job.fence },
-        status: 'running',
-        started_at: '$$NOW',
-      },
-    },
-  ], { upsert: true });
+  try {
+    await (deps.insertExecution ?? insertExecution)(db, {
+      executionId,
+      jobId: job.id,
+      workerId,
+      attemptNumber: (job.attempt_count ?? 0) + 1,
+      fence: job.fence,
+    });
+  } catch (err) {
+    await putBack(db, job.id, job.fence).catch(() => undefined);
+    throw err;
+  }
 
   const { _id, ...rest } = job as Record<string, any>;
   return { ...rest, reservation_id: reservationId, execution_id: executionId } as ClaimedJob;
+}
+
+export interface ExecutionInsert {
+  executionId: string;
+  jobId: string;
+  workerId: string;
+  attemptNumber: number;
+  fence: number;
+}
+
+/** Test seam: lets tests make the execution-row insert fail. */
+export interface ClaimDeps {
+  insertExecution?: (db: Db, row: ExecutionInsert) => Promise<void>;
+}
+
+async function insertExecution(db: Db, r: ExecutionInsert): Promise<void> {
+  await db.collection('job_executions').updateOne(
+    { id: r.executionId },
+    [
+      {
+        $set: {
+          id: { $literal: r.executionId },
+          job_id: { $literal: r.jobId },
+          worker_id: { $literal: r.workerId },
+          attempt_number: { $literal: r.attemptNumber },
+          fence: { $literal: r.fence },
+          status: 'running',
+          started_at: '$$NOW',
+        },
+      },
+    ],
+    { upsert: true }
+  );
+}
+
+/**
+ * Undoes our own claim. Fenced so only the claimer's update matches; the fence
+ * stays incremented and attempt_count is untouched. Status goes to `queued`
+ * even if the job was scheduled/retrying: run_at is unchanged, so it is still
+ * claimable immediately.
+ */
+async function putBack(db: Db, jobId: string, fence: number): Promise<void> {
+  await db.collection('jobs').updateOne({ id: jobId, fence, status: 'running' }, [
+    {
+      $set: {
+        status: 'queued',
+        lease_owner: null,
+        lease_expires_at: null,
+        started_at: null,
+        updated_at: '$$NOW',
+      },
+    },
+  ]);
 }

@@ -1,7 +1,7 @@
 import { Db } from 'mongodb';
 import { startTestDb, resetDb, stopTestDb } from '../helpers/db';
 import { makeOrgProjectQueue, makeJob } from '../helpers/factories';
-import { reserveSlot } from '../../src/core/slots';
+import { reserveSlot, returnSlot } from '../../src/core/slots';
 import { claimJob } from '../../src/core/claim';
 
 describe('claimJob', () => {
@@ -26,7 +26,7 @@ describe('claimJob', () => {
   }
 
   async function newQueue(overrides: Record<string, unknown> = {}) {
-    const { queue } = await makeOrgProjectQueue(db, { queue: { running_count: 0, ...overrides } });
+    const { queue } = await makeOrgProjectQueue(db, { queue: { running_count: 0, concurrency_limit: 5, ...overrides } });
     return queue;
   }
 
@@ -80,8 +80,10 @@ describe('claimJob', () => {
     await makeJob(db, queue.id, { run_at: past(), timeout_ms: 60_000 });
     const before = Date.now();
     const claimed = await claim(queue.id);
-    const expected = before + 60_000 + 30_000;
-    expect(Math.abs((claimed!.lease_expires_at as Date).getTime() - expected)).toBeLessThan(2000);
+    const after = Date.now();
+    const lease = (claimed!.lease_expires_at as Date).getTime();
+    expect(lease).toBeGreaterThanOrEqual(before + 90_000 - 2000);
+    expect(lease).toBeLessThanOrEqual(after + 90_000 + 2000);
   });
 
   it('20 concurrent claimers on 5 jobs claim each job exactly once', async () => {
@@ -91,8 +93,15 @@ describe('claimJob', () => {
       Array.from({ length: 20 }, (_, i) => claim(queue.id, `worker-${i}`))
     );
     const ids = results.filter((r) => r !== null).map((r) => r!.id);
+    const claimed = results.filter((r) => r !== null);
     expect(ids).toHaveLength(5);
     expect(new Set(ids).size).toBe(5);
+    expect(claimed.every((c) => c!.fence === 1)).toBe(true);
+    expect(new Set(claimed.map((c) => c!.execution_id)).size).toBe(5);
+    expect(await db.collection('job_executions').countDocuments()).toBe(5);
+    expect(
+      await db.collection('queue_slot_reservations').countDocuments({ job_id: { $ne: null } })
+    ).toBe(5);
     const stillRunning = await db.collection('jobs').countDocuments({ status: 'running' });
     expect(stillRunning).toBe(5);
   });
@@ -121,5 +130,31 @@ describe('claimJob', () => {
       fence: 1,
     });
     expect(await db.collection('job_executions').countDocuments({ job_id: job.id })).toBe(0);
+  });
+
+  it('puts the job back and rethrows when the execution insert fails', async () => {
+    const queue = await newQueue({ concurrency_limit: 5 });
+    const job = await makeJob(db, queue.id, { run_at: past() });
+    const reservation = await reserveSlot(db, queue.id, 'w1');
+    await expect(
+      claimJob(db, queue.id, 'w1', reservation!, {
+        insertExecution: async () => {
+          throw new Error('boom');
+        },
+      })
+    ).rejects.toThrow('boom');
+    const after = await db.collection('jobs').findOne({ id: job.id });
+    expect(after).toMatchObject({
+      status: 'queued',
+      lease_owner: null,
+      lease_expires_at: null,
+      started_at: null,
+      attempt_count: 0,
+      fence: 1,
+    });
+    // Caller still owns the reservation and returns it.
+    await returnSlot(db, queue.id, reservation!);
+    expect((await db.collection('queues').findOne({ id: queue.id }))?.running_count).toBe(0);
+    expect(await db.collection('queue_slot_reservations').countDocuments()).toBe(0);
   });
 });

@@ -86,6 +86,11 @@ export async function makeJob(db: Db, queueId: string, overrides: Doc = {}): Pro
     error: null,
     created_at: now,
     updated_at: now,
+    fence: 0,
+    lease_owner: null,
+    lease_expires_at: null,
+    timeout_ms: 300000,
+    release_count: 0,
     ...overrides,
   };
   await db.collection('jobs').insertOne(job);

@@ -39,6 +39,7 @@ export async function reserveSlot(db: Db, queueId: string, workerId: string): Pr
     {
       id: queueId,
       is_paused: false,
+      // A missing running_count compares as less-than (migration backfills it).
       $expr: { $lt: ['$running_count', '$concurrency_limit'] },
     },
     { $inc: { running_count: 1 } }
@@ -64,7 +65,15 @@ export async function reserveSlot(db: Db, queueId: string, workerId: string): Pr
       { upsert: true }
     );
   } catch (err) {
-    // No reservation doc exists, so nobody else will ever decrement for it.
+    // The upsert may or may not have applied (ambiguous error). Delete the doc
+    // first, ignoring the result: afterwards no reservation exists, so nobody
+    // else can decrement for it. The counter was incremented exactly once
+    // above, so exactly one decrement here is correct whether or not the doc
+    // existed.
+    await db
+      .collection('queue_slot_reservations')
+      .deleteOne({ id: reservationId })
+      .catch(() => undefined);
     await db
       .collection('queues')
       .updateOne({ id: queueId }, { $inc: { running_count: -1 } })
@@ -74,11 +83,16 @@ export async function reserveSlot(db: Db, queueId: string, workerId: string): Pr
   return reservationId;
 }
 
-/** Ties a provisional reservation to the job that was claimed with it. */
-export async function attachReservation(db: Db, reservationId: string, jobId: string): Promise<void> {
-  await db
+/**
+ * Ties a provisional reservation to the job that was claimed with it.
+ * Returns false when the reservation no longer exists (e.g. reaped); callers
+ * must then abort the claim.
+ */
+export async function attachReservation(db: Db, reservationId: string, jobId: string): Promise<boolean> {
+  const res = await db
     .collection('queue_slot_reservations')
     .updateOne({ id: reservationId }, { $set: { job_id: jobId } });
+  return res.matchedCount === 1;
 }
 
 /** Gives the slot back when no job was claimed. Safe to call more than once. */

@@ -1,21 +1,19 @@
 import { MongoClient, Db } from 'mongodb';
-import dotenv from 'dotenv';
-
-dotenv.config();
-
-const uri = process.env.MONGODB_URI || 'mongodb://localhost:27017';
-const dbName = process.env.MONGODB_DB || 'job_scheduler';
+import { config } from '../config';
 
 // Singleton client and db instances.
-let client: MongoClient;
-let db: Db;
+let client: MongoClient | undefined;
+let db: Db | undefined;
 
-export async function connectDb(): Promise<void> {
-  if (client) return; // already connected
-  client = new MongoClient(uri);
-  await client.connect();
-  db = client.db(dbName);
-  console.log(`[db] connected to MongoDB (db=${dbName})`);
+export async function connectDb(uri?: string, dbName?: string): Promise<Db> {
+  if (client && db) return db; // already connected
+  const name = dbName ?? config.mongoDb;
+  const c = new MongoClient(uri ?? config.mongoUri);
+  await c.connect();
+  client = c;
+  db = c.db(name);
+  console.log(`[db] connected to MongoDB (db=${name})`);
+  return db;
 }
 
 export function getDb(): Db {
@@ -24,5 +22,8 @@ export function getDb(): Db {
 }
 
 export async function closeDb(): Promise<void> {
-  if (client) await client.close();
+  const c = client;
+  client = undefined;
+  db = undefined;
+  if (c) await c.close();
 }

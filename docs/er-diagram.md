@@ -2,7 +2,7 @@
 
 The database is MongoDB. Collections mirror the relational schema below
 (each entity is a MongoDB collection; `id` fields are UUIDs rather than
-ObjectIds, kept for API compatibility). The init script is `db/init-mongo.js`.
+ObjectIds, kept for API compatibility). Indexes and migrations live in `server/src/db` (`npm run migrate`).
 The original PostgreSQL schema is preserved in `db/schema.sql` for reference.
 
 ```mermaid

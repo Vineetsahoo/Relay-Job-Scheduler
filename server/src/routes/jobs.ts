@@ -5,6 +5,7 @@ import parser from 'cron-parser';
 import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertQueueAccess } from './queues';
+import { buildJobDoc, resolveQueueDefaults, resolveJobTimeoutMs } from '../core/jobDoc';
 import { getPageParams, paginatedResponse } from '../utils/pagination';
 
 const router = Router();
@@ -16,59 +17,11 @@ async function assertJobAccess(userId: string, jobId: string) {
   await assertQueueAccess(userId, job.queue_id as string);
 }
 
-/** Fetches the retry policy max_attempts for a queue. */
-async function getQueueDefaults(queueId: string): Promise<{ maxAttempts: number }> {
-  const db = getDb();
-  const queue = await db.collection('queues').findOne({ id: queueId });
-  if (!queue) return { maxAttempts: 5 };
-
-  if (queue.retry_policy_id) {
-    const policy = await db.collection('retry_policies').findOne({ id: queue.retry_policy_id });
-    if (policy) return { maxAttempts: policy.max_attempts as number };
-  }
-  return { maxAttempts: 5 };
-}
-
 /** Resolves when a job should run based on run_at / delay_seconds fields. */
 function resolveRunAt(runAt?: string, delaySeconds?: number): Date {
   if (runAt) return new Date(runAt);
   if (delaySeconds) return new Date(Date.now() + delaySeconds * 1000);
   return new Date();
-}
-
-/** Builds a new job document ready for insertion. */
-function buildJobDoc(
-  queueId: string,
-  type: string,
-  payload: Record<string, any>,
-  priority: number,
-  idempotencyKey: string | undefined,
-  runAt: Date,
-  maxAttempts: number
-) {
-  const now = new Date();
-  return {
-    id: uuidv4(),
-    queue_id: queueId,
-    scheduled_job_id: null,
-    batch_id: null,
-    idempotency_key: idempotencyKey ?? null,
-    type,
-    payload,
-    priority,
-    status: runAt.getTime() > Date.now() ? 'scheduled' : 'queued',
-    run_at: runAt,
-    attempt_count: 0,
-    max_attempts: maxAttempts,
-    claimed_by: null,
-    claimed_at: null,
-    started_at: null,
-    completed_at: null,
-    result: null,
-    error: null,
-    created_at: now,
-    updated_at: now,
-  };
 }
 
 const baseJobFields = {
@@ -77,6 +30,7 @@ const baseJobFields = {
   payload: z.record(z.any()).default({}),
   priority: z.number().int().default(0),
   idempotency_key: z.string().max(255).optional(),
+  timeout_seconds: z.number().min(1).max(900).optional(),
 };
 
 // ----------------------------------------------------------------------------
@@ -108,8 +62,17 @@ router.post(
     }
 
     const runAt = resolveRunAt(body.run_at, body.delay_seconds);
-    const { maxAttempts } = await getQueueDefaults(body.queue_id);
-    const job = buildJobDoc(body.queue_id, body.type, body.payload, body.priority, body.idempotency_key, runAt, maxAttempts);
+    const defaults = await resolveQueueDefaults(db, body.queue_id);
+    const job = buildJobDoc({
+      queueId: body.queue_id,
+      type: body.type,
+      payload: body.payload,
+      priority: body.priority,
+      idempotencyKey: body.idempotency_key,
+      runAt,
+      retry: defaults.retry,
+      timeoutMs: resolveJobTimeoutMs(body.type, body.payload, body.timeout_seconds, defaults.queueDefaultTimeoutSec),
+    });
 
     await db.collection('jobs').insertOne(job);
     const { _id, ...data } = job as any;
@@ -140,33 +103,22 @@ router.post(
     const body = batchJobSchema.parse(req.body);
     await assertQueueAccess(req.user!.id, body.queue_id);
 
-    const { maxAttempts } = await getQueueDefaults(body.queue_id);
+    const db = getDb();
+    const defaults = await resolveQueueDefaults(db, body.queue_id);
     const batchId = uuidv4();
     const now = new Date();
-
-    const db = getDb();
-    const jobs = body.jobs.map((j) => ({
-      id: uuidv4(),
-      queue_id: body.queue_id,
-      scheduled_job_id: null,
-      batch_id: batchId,
-      idempotency_key: null,
-      type: j.type,
-      payload: j.payload,
-      priority: j.priority,
-      status: 'queued',
-      run_at: now,
-      attempt_count: 0,
-      max_attempts: maxAttempts,
-      claimed_by: null,
-      claimed_at: null,
-      started_at: null,
-      completed_at: null,
-      result: null,
-      error: null,
-      created_at: now,
-      updated_at: now,
-    }));
+    const jobs = body.jobs.map((j) =>
+      buildJobDoc({
+        queueId: body.queue_id,
+        type: j.type,
+        payload: j.payload,
+        priority: j.priority,
+        runAt: now,
+        retry: defaults.retry,
+        timeoutMs: resolveJobTimeoutMs(j.type, j.payload, undefined, defaults.queueDefaultTimeoutSec),
+        batchId,
+      })
+    );
 
     await db.collection('jobs').insertMany(jobs);
     const inserted = jobs.map(({ _id, ...j }: any) => j);

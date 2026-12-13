@@ -317,7 +317,7 @@ export class RelayWorker {
       clearTimeout(deadline);
     }
     for (const a of this.active.values()) a.ac.abort('shutdown');
-    await Promise.allSettled([...this.inflight]);
+    await Promise.allSettled(this.inflight);
     clearInterval(this.heartbeatTimer);
     await this.db
       .collection('workers')

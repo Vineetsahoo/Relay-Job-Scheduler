@@ -316,6 +316,34 @@ describe('RelayWorker', () => {
       expect(await runningCount(queue.id)).toBe(0);
     });
 
+    it('stop() is bounded by shutdownDeadlineMs when a poll hangs', async () => {
+      await runnable();
+      const w = mk({ shutdownDeadlineMs: 150, deps: { claimJob: () => new Promise(() => undefined) } });
+      await w.start();
+      void w.pollOnce().catch(() => undefined);
+      await waitFor(async () => (await reservations()) >= 1);
+      const t0 = Date.now();
+      await w.stop();
+      expect(Date.now() - t0).toBeLessThan(1500);
+      expect((await db.collection('workers').findOne({ id: w.id }))!.status).toBe('offline');
+    });
+
+    it('start() can be retried after the registration write fails', async () => {
+      const w = mk();
+      const real = db.collection.bind(db);
+      let failed = false;
+      const spy = jest.spyOn(db, 'collection').mockImplementation(((name: string) => {
+        if (name === 'workers' && !failed) {
+          failed = true;
+          throw new Error('write failed');
+        }
+        return real(name);
+      }) as typeof db.collection);
+      await expect(w.start()).rejects.toThrow('write failed');
+      spy.mockRestore();
+      await w.start();
+    });
+
     it('start() twice is rejected', async () => {
       const w = mk();
       await w.start();

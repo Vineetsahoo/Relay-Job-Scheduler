@@ -100,11 +100,16 @@ export class RelayWorker {
     if (this.started) throw new Error('RelayWorker already started');
     this.started = true;
     try {
-      await assertSchemaVersion(this.db);
+      await this.register();
     } catch (err) {
       this.started = false;
       throw err;
     }
+    this.startTimers();
+  }
+
+  private async register(): Promise<void> {
+    await assertSchemaVersion(this.db);
     await this.db.collection('workers').updateOne({ id: this.id }, [
       {
         $set: {
@@ -120,6 +125,9 @@ export class RelayWorker {
       },
     ], { upsert: true });
     console.log(`[worker] registered as ${this.o.name} (id=${this.id}, concurrency=${this.o.concurrency})`);
+  }
+
+  private startTimers(): void {
     this.pollTimer = setInterval(() => this.tick('poll', () => this.pollOnce()), this.o.pollIntervalMs);
     this.heartbeatTimer = setInterval(() => this.tick('heartbeat', () => this.heartbeat()), this.o.heartbeatIntervalMs);
     this.reaperTimer = setInterval(() => this.tick('reaper', () => this.reap()), this.o.reaperIntervalMs);
@@ -214,6 +222,7 @@ export class RelayWorker {
           } catch (err) {
             console.error(`[worker] release of late claim ${job.id} failed; lease expiry will recover it`, err);
           }
+          await rateLimitHooks.refundToken(this.db, queue).catch(() => undefined);
           break;
         }
         remaining--;
@@ -363,6 +372,21 @@ export class RelayWorker {
     }
   }
 
+  /** Waits for the promises, but never longer than shutdownDeadlineMs; stragglers fall back to the reaper. */
+  private async boundedWait(ps: Set<Promise<unknown>>): Promise<void> {
+    let t: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(ps),
+        new Promise<void>((r) => {
+          t = setTimeout(r, this.o.shutdownDeadlineMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(t);
+    }
+  }
+
   /** Idempotent: repeated calls return the same promise. */
   stop(): Promise<void> {
     return (this.stopPromise ??= this.doStop());
@@ -374,7 +398,7 @@ export class RelayWorker {
     clearInterval(this.schedulerTimer);
     clearInterval(this.reaperTimer);
     // A poll mid-claim must finish first: its job is then released, never orphaned.
-    await Promise.allSettled(this.polls);
+    await this.boundedWait(this.polls);
     await this.db.collection('workers').updateOne({ id: this.id }, { $set: { status: 'draining' } }).catch(() => undefined);
 
     if (this.active.size > 0) {
@@ -388,11 +412,11 @@ export class RelayWorker {
       clearTimeout(deadline);
     }
     for (const a of this.active.values()) a.ac.abort('shutdown');
-    await Promise.allSettled(this.inflight);
+    await this.boundedWait(this.inflight);
     // Heartbeats kept running while draining; stop them and let an in-flight one land
     // before writing 'offline' so it cannot overwrite it.
     clearInterval(this.heartbeatTimer);
-    await Promise.allSettled(this.inflight);
+    await this.boundedWait(this.inflight);
     await this.db
       .collection('workers')
       .updateOne({ id: this.id }, { $set: { status: 'offline', active_job_count: 0 } })

@@ -219,7 +219,8 @@ describe('RelayWorker', () => {
     const w = mk();
     await w.start();
     await waitFor(async () => (await getJob(claimed.id)).status === 'retrying');
-    expect(await runningCount(queue.id)).toBe(0);
+    // Slot release is a follow-up after the fenced status write, so poll for it.
+    await waitFor(async () => (await runningCount(queue.id)) === 0);
   });
 
   it('full loop: start() polls, runs and completes a job; kill() writes nothing further', async () => {

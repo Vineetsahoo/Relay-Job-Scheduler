@@ -4,6 +4,8 @@ import { makeOrgProjectQueue, makeJob } from '../helpers/factories';
 import { ensureIndexes, INDEX_SPECS } from '../../src/db/indexes';
 import { runMigrations, assertSchemaVersion, SCHEMA_VERSION } from '../../src/db/migrations';
 
+jest.setTimeout(60000); // index builds on Mongo 7 can be slow on shared CI runners
+
 describe('indexes and migrations', () => {
   let db: Db;
 
@@ -16,7 +18,7 @@ describe('indexes and migrations', () => {
   // resetDb keeps indexes; these tests need a pristine (index-free) database.
   beforeEach(async () => {
     await db.dropDatabase();
-  });
+  }, 60000);
 
   const indexByKey = async (collection: string, key: Record<string, number>) => {
     const all = await db.collection(collection).listIndexes().toArray();

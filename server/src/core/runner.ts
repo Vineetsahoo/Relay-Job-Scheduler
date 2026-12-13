@@ -26,6 +26,13 @@ import { DEFAULT_TIMEOUT_MS } from './constants';
  *   - stop() drains until shutdownDeadlineMs, then aborts the rest with reason
  *     'shutdown'; those attempts are `released` and consume no attempt (B11).
  *   - Every worker runs the reaper and repairSlots; heartbeats use DB time.
+ *   - stop() waits for any in-flight poll first; a job claimed after stop began
+ *     is released immediately instead of being executed, so none is orphaned.
+ *
+ * Caveat: a handler that ignores its AbortSignal cannot be cancelled. Its slot
+ * is freed at timeout/shutdown while the handler may still be running, so for
+ * uncooperative handlers concurrency can briefly exceed the cap. ctx.log is a
+ * no-op once the attempt is aborted or finished.
  */
 
 export interface RunnerOptions {
@@ -39,7 +46,7 @@ export interface RunnerOptions {
   /** Test seam: overrides the lease renewal interval. */
   renewIntervalMs?: number;
   /** Test seam: replace core calls. */
-  deps?: { renewLease?: typeof renewLease; finishAttempt?: typeof finishAttempt };
+  deps?: { renewLease?: typeof renewLease; finishAttempt?: typeof finishAttempt; claimJob?: typeof claimJob };
 }
 
 /** Seam for Task 6.1 (token bucket). Swap the members; runner internals stay untouched. */
@@ -56,6 +63,7 @@ export const cronHooks = {
 interface ActiveAttempt {
   ac: AbortController;
   abandoned: boolean;
+  done: boolean;
   clear: () => void;
 }
 
@@ -68,8 +76,10 @@ export class RelayWorker {
   private heartbeatTimer?: NodeJS.Timeout;
   private schedulerTimer?: NodeJS.Timeout;
   private reaperTimer?: NodeJS.Timeout;
+  private started = false;
   private stopping = false;
-  private stopped = false;
+  private stopPromise?: Promise<void>;
+  private readonly polls = new Set<Promise<number>>();
   private idleResolvers: Array<() => void> = [];
 
   constructor(private readonly db: Db, opts: RunnerOptions) {
@@ -87,7 +97,14 @@ export class RelayWorker {
   }
 
   async start(): Promise<void> {
-    await assertSchemaVersion(this.db);
+    if (this.started) throw new Error('RelayWorker already started');
+    this.started = true;
+    try {
+      await assertSchemaVersion(this.db);
+    } catch (err) {
+      this.started = false;
+      throw err;
+    }
     await this.db.collection('workers').updateOne({ id: this.id }, [
       {
         $set: {
@@ -151,31 +168,52 @@ export class RelayWorker {
 
   /** One poll cycle. Returns how many jobs were claimed (and started). */
   async pollOnce(): Promise<number> {
+    const p = this.doPoll();
+    this.polls.add(p);
+    try {
+      return await p;
+    } finally {
+      this.polls.delete(p);
+    }
+  }
+
+  private async doPoll(): Promise<number> {
     if (this.stopping) return 0;
     let remaining = this.o.concurrency - this.active.size;
     if (remaining <= 0) return 0;
+    const claim = this.o.deps?.claimJob ?? claimJob;
+    const finish = this.o.deps?.finishAttempt ?? finishAttempt;
     const queues = await this.db.collection('queues').find({ is_paused: false }).sort({ priority: -1 }).toArray();
     let claimed = 0;
     for (const queue of queues) {
       while (remaining > 0 && !this.stopping) {
         const reservation = await reserveSlot(this.db, queue.id, this.id);
         if (!reservation) break;
-        if (!(await rateLimitHooks.takeToken(this.db, queue))) {
-          await returnSlot(this.db, queue.id, reservation);
-          break;
-        }
-        let job: ClaimedJob | null;
+        let tokenTaken = false;
+        let job: ClaimedJob | null = null;
         try {
-          job = await claimJob(this.db, queue.id, this.id, reservation);
+          if (!(await rateLimitHooks.takeToken(this.db, queue))) {
+            await returnSlot(this.db, queue.id, reservation);
+            break;
+          }
+          tokenTaken = true;
+          job = await claim(this.db, queue.id, this.id, reservation);
         } catch (err) {
-          await returnSlot(this.db, queue.id, reservation).catch(() => undefined);
-          await rateLimitHooks.refundToken(this.db, queue).catch(() => undefined);
           console.error('[worker] claim error', err);
+          await this.giveBack(queue, reservation, tokenTaken);
           break;
         }
         if (!job) {
-          await returnSlot(this.db, queue.id, reservation);
-          await rateLimitHooks.refundToken(this.db, queue);
+          await this.giveBack(queue, reservation, true);
+          break;
+        }
+        if (this.stopping) {
+          // Claimed while stop() was draining: hand it straight back, never execute.
+          try {
+            await finish(this.db, job, { kind: 'released' });
+          } catch (err) {
+            console.error(`[worker] release of late claim ${job.id} failed; lease expiry will recover it`, err);
+          }
           break;
         }
         remaining--;
@@ -187,6 +225,21 @@ export class RelayWorker {
       }
     }
     return claimed;
+  }
+
+  /** Returns the slot (and the token, if taken); failures are logged, never thrown. */
+  private async giveBack(queue: Record<string, any>, reservation: string, refund: boolean): Promise<void> {
+    try {
+      await returnSlot(this.db, queue.id, reservation);
+    } catch (err) {
+      console.error('[worker] returnSlot failed; repairSlots will recover it', err);
+    }
+    if (!refund) return;
+    try {
+      await rateLimitHooks.refundToken(this.db, queue);
+    } catch (err) {
+      console.error('[worker] refundToken failed', err);
+    }
   }
 
   private async log(job: ClaimedJob, message: string, level: 'info' | 'warn' | 'error' = 'info'): Promise<void> {
@@ -202,7 +255,7 @@ export class RelayWorker {
 
   async execute(job: ClaimedJob): Promise<void> {
     const ac = new AbortController();
-    const entry: ActiveAttempt = { ac, abandoned: false, clear: () => undefined };
+    const entry: ActiveAttempt = { ac, abandoned: false, done: false, clear: () => undefined };
     this.active.set(job.id, entry);
     let fencedOut = false;
     const timeoutMs = job.timeout_ms ?? DEFAULT_TIMEOUT_MS;
@@ -228,6 +281,16 @@ export class RelayWorker {
         });
     }, this.o.renewIntervalMs || renewIntervalMs(job));
     let onAbort: (() => void) | undefined;
+    // No-op once the attempt is aborted or finished; never rejects (a handler that
+    // ignores its signal must not crash the process or write misattributed logs).
+    const log = async (m: string, l: 'info' | 'warn' | 'error' = 'info'): Promise<void> => {
+      if (ac.signal.aborted || entry.done) return;
+      try {
+        await this.log(job, m, l);
+      } catch (err) {
+        console.warn(`[worker] job log write failed for ${job.id}`, err);
+      }
+    };
     entry.clear = () => {
       clearTimeout(timeoutTimer);
       clearInterval(renewTimer);
@@ -237,6 +300,7 @@ export class RelayWorker {
     try {
       const aborted = new Promise<never>((_, reject) => {
         onAbort = () => reject(new Error(`aborted: ${String(ac.signal.reason)}`));
+        if (ac.signal.aborted) return onAbort();
         ac.signal.addEventListener('abort', onAbort, { once: true });
       });
       aborted.catch(() => undefined);
@@ -245,7 +309,8 @@ export class RelayWorker {
       try {
         const handler = getHandler(job.type);
         if (!handler) throw new Error(`No handler registered for job type '${job.type}'`);
-        await this.log(job, `Attempt ${(job.attempt_count ?? 0) + 1} started by ${this.o.name}`).catch(() => undefined);
+        await log(`Attempt ${(job.attempt_count ?? 0) + 1} started by ${this.o.name}`);
+        if (ac.signal.aborted) throw new Error(`aborted: ${String(ac.signal.reason)}`);
         const handlerPromise = Promise.resolve().then(() =>
           handler({
             jobId: job.id,
@@ -254,7 +319,7 @@ export class RelayWorker {
             projectId: (job as any).project_id ?? '',
             payload: job.payload,
             signal: ac.signal,
-            log: (m, l) => this.log(job, m, l),
+            log,
           })
         );
         handlerPromise.catch(() => undefined);
@@ -287,6 +352,7 @@ export class RelayWorker {
         console.error(`[worker] finishAttempt failed for job ${job.id}; lease expiry will recover it`, err);
       }
     } finally {
+      entry.done = true;
       entry.clear();
       this.active.delete(job.id);
       if (this.active.size === 0) {
@@ -297,13 +363,18 @@ export class RelayWorker {
     }
   }
 
-  async stop(): Promise<void> {
-    if (this.stopped) return;
-    this.stopped = true;
+  /** Idempotent: repeated calls return the same promise. */
+  stop(): Promise<void> {
+    return (this.stopPromise ??= this.doStop());
+  }
+
+  private async doStop(): Promise<void> {
     this.stopping = true;
     clearInterval(this.pollTimer);
     clearInterval(this.schedulerTimer);
     clearInterval(this.reaperTimer);
+    // A poll mid-claim must finish first: its job is then released, never orphaned.
+    await Promise.allSettled(this.polls);
     await this.db.collection('workers').updateOne({ id: this.id }, { $set: { status: 'draining' } }).catch(() => undefined);
 
     if (this.active.size > 0) {
@@ -318,7 +389,10 @@ export class RelayWorker {
     }
     for (const a of this.active.values()) a.ac.abort('shutdown');
     await Promise.allSettled(this.inflight);
+    // Heartbeats kept running while draining; stop them and let an in-flight one land
+    // before writing 'offline' so it cannot overwrite it.
     clearInterval(this.heartbeatTimer);
+    await Promise.allSettled(this.inflight);
     await this.db
       .collection('workers')
       .updateOne({ id: this.id }, { $set: { status: 'offline', active_job_count: 0 } })
@@ -328,7 +402,7 @@ export class RelayWorker {
   /** TEST ONLY: simulates a crash. Stops every timer and writes nothing more. */
   kill(): void {
     this.stopping = true;
-    this.stopped = true;
+    this.stopPromise ??= Promise.resolve();
     clearInterval(this.pollTimer);
     clearInterval(this.schedulerTimer);
     clearInterval(this.reaperTimer);

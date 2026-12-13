@@ -1,7 +1,7 @@
 import { Db } from 'mongodb';
 import { startTestDb, resetDb, stopTestDb } from '../helpers/db';
 import { makeOrgProjectQueue, makeJob } from '../helpers/factories';
-import { RelayWorker, RunnerOptions } from '../../src/core/runner';
+import { RelayWorker, RunnerOptions, rateLimitHooks } from '../../src/core/runner';
 import { reserveSlot } from '../../src/core/slots';
 import { claimJob } from '../../src/core/claim';
 import { renewLease } from '../../src/core/lease';
@@ -230,8 +230,140 @@ describe('RelayWorker', () => {
     const w = mk();
     await w.start();
     await waitFor(async () => (await getJob(job.id)).status === 'completed');
+    await waitFor(() => w.activeCount === 0);
     expect((await getJob(job.id)).result).toEqual({ done: 1 });
     w.kill();
     expect(w.activeCount).toBe(0);
+  });
+
+  describe('slot hygiene and shutdown races', () => {
+    const reservations = () => db.collection('queue_slot_reservations').countDocuments();
+    const runnable = async () => {
+      const { queue } = await makeOrgProjectQueue(db);
+      const job = await makeJob(db, queue.id, { type: 't_ok2', retry: RETRY, run_at: new Date(Date.now() - 1000) });
+      return { queue, job };
+    };
+    beforeAll(() => registerHandler('t_ok2', async () => undefined));
+
+    it('claim returning null returns the slot', async () => {
+      const { queue } = await runnable();
+      const w = mk({ deps: { claimJob: async () => null } });
+      expect(await w.pollOnce()).toBe(0);
+      expect(await runningCount(queue.id)).toBe(0);
+      expect(await reservations()).toBe(0);
+    });
+
+    it('claim throwing returns the slot', async () => {
+      const { queue } = await runnable();
+      const w = mk({
+        deps: {
+          claimJob: async () => {
+            throw new Error('boom');
+          },
+        },
+      });
+      const spy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        expect(await w.pollOnce()).toBe(0);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await runningCount(queue.id)).toBe(0);
+      expect(await reservations()).toBe(0);
+    });
+
+    it('takeToken throwing returns the slot; a taken token is refunded when claim returns null', async () => {
+      const { queue } = await runnable();
+      const orig = { ...rateLimitHooks };
+      const refunds: number[] = [];
+      const spy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        rateLimitHooks.takeToken = async () => {
+          throw new Error('bucket down');
+        };
+        rateLimitHooks.refundToken = async () => {
+          refunds.push(1);
+        };
+        expect(await mk().pollOnce()).toBe(0);
+        expect(await runningCount(queue.id)).toBe(0);
+        expect(refunds).toHaveLength(0);
+
+        rateLimitHooks.takeToken = async () => true;
+        expect(await mk({ deps: { claimJob: async () => null } }).pollOnce()).toBe(0);
+        expect(refunds).toHaveLength(1);
+        expect(await runningCount(queue.id)).toBe(0);
+      } finally {
+        Object.assign(rateLimitHooks, orig);
+        spy.mockRestore();
+      }
+    });
+
+    it('stop() called twice returns the same result and is safe', async () => {
+      registerHandler('t_long2', async (ctx) => {
+        await sleep(10_000, ctx.signal);
+      });
+      const { queue } = await makeOrgProjectQueue(db);
+      const job = await makeJob(db, queue.id, { type: 't_long2', retry: RETRY, run_at: new Date(Date.now() - 1000) });
+      const w = mk({ shutdownDeadlineMs: 50 });
+      await w.pollOnce();
+      await waitFor(() => w.activeCount === 1);
+      const [a, b] = [w.stop(), w.stop()];
+      expect(a).toBe(b);
+      await Promise.all([a, b]);
+      await w.stop();
+      const after = await getJob(job.id);
+      expect(after).toMatchObject({ status: 'queued', attempt_count: 0, release_count: 1 });
+      expect(await runningCount(queue.id)).toBe(0);
+    });
+
+    it('start() twice is rejected', async () => {
+      const w = mk();
+      await w.start();
+      await expect(w.start()).rejects.toThrow(/already started/);
+    });
+
+    it('a job claimed while stop() is draining is released, not orphaned', async () => {
+      const { queue, job } = await runnable();
+      let entered!: () => void;
+      const inClaim = new Promise<void>((r) => (entered = r));
+      let proceed!: () => void;
+      const gate = new Promise<void>((r) => (proceed = r));
+      const w = mk({
+        deps: {
+          claimJob: async (...args) => {
+            entered();
+            await gate;
+            return claimJob(...args);
+          },
+        },
+      });
+      const poll = w.pollOnce();
+      await inClaim;
+      const stopP = w.stop();
+      proceed();
+      await Promise.all([poll, stopP]);
+      const after = await getJob(job.id);
+      expect(after).toMatchObject({ status: 'queued', attempt_count: 0, release_count: 1 });
+      expect(await runningCount(queue.id)).toBe(0);
+      expect(await reservations()).toBe(0);
+    });
+
+    it('ctx.log after abort is a no-op and never rejects', async () => {
+      let lateLog: Promise<void> | undefined;
+      let finish!: () => void;
+      const gate = new Promise<void>((r) => (finish = r));
+      registerHandler('t_late_log', async (ctx) => {
+        await gate;
+        lateLog = ctx.log('late');
+      });
+      const { queue } = await makeOrgProjectQueue(db);
+      const w = mk();
+      const claimed = await claim(w, queue, 't_late_log', { timeout_ms: 100 });
+      await w.execute(claimed);
+      finish();
+      await waitFor(() => lateLog !== undefined);
+      await expect(lateLog).resolves.toBeUndefined();
+      expect(await db.collection('job_logs').countDocuments({ job_id: claimed.id, message: 'late' })).toBe(0);
+    });
   });
 });

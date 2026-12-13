@@ -1,7 +1,9 @@
 import { Db } from 'mongodb';
+import { v4 as uuidv4 } from 'uuid';
 import { startTestDb, stopTestDb } from '../helpers/db';
 import { makeOrgProjectQueue, makeJob } from '../helpers/factories';
 import { ensureIndexes, INDEX_SPECS } from '../../src/db/indexes';
+import { RelayWorker } from '../../src/core/runner';
 import { runMigrations, assertSchemaVersion, SCHEMA_VERSION } from '../../src/db/migrations';
 
 jest.setTimeout(60000); // index builds on Mongo 7 can be slow on shared CI runners
@@ -189,5 +191,97 @@ describe('indexes and migrations', () => {
     await runMigrations(db);
     await expect(assertSchemaVersion(db)).resolves.toBeUndefined();
     expect(await db.collection('meta').findOne({ key: 'schema_version' })).toMatchObject({ value: 2 });
+  });
+
+  it('v1 dataset migrates and is fully processed by v2 workers', async () => {
+    // v1-shaped data: no fence/lease/retry/timeout fields, no running_count on the queue.
+    await db.collection('retry_policies').insertOne({
+      id: 'rp-fast',
+      strategy: 'fixed',
+      base_delay_seconds: 1,
+      max_delay_seconds: 5,
+      max_attempts: 5,
+    });
+    const { queue } = await makeOrgProjectQueue(db, {
+      queue: { retry_policy_id: 'rp-fast' },
+    });
+    const past = new Date(Date.now() - 60_000);
+    const v1Job = (status: string, extra: Record<string, unknown> = {}) => ({
+      id: uuidv4(),
+      queue_id: queue.id,
+      scheduled_job_id: null,
+      batch_id: null,
+      idempotency_key: null,
+      type: 'log_message',
+      payload: { message: 'v1' },
+      priority: 0,
+      status,
+      run_at: past,
+      attempt_count: 0,
+      max_attempts: 3,
+      claimed_by: null,
+      claimed_at: null,
+      started_at: null,
+      completed_at: null,
+      result: null,
+      error: null,
+      created_at: past,
+      updated_at: past,
+      ...extra,
+    });
+    const docs = [
+      v1Job('claimed', { claimed_by: 'old-worker', claimed_at: past }),
+      v1Job('running', {
+        claimed_by: 'old-worker',
+        claimed_at: past,
+        started_at: past,
+        attempt_count: 1,
+      }),
+      v1Job('scheduled'),
+    ];
+    await db.collection('jobs').insertMany(docs);
+    expect(
+      await db.collection('queues').findOne({ id: queue.id }),
+    ).not.toHaveProperty('running_count');
+
+    await runMigrations(db);
+
+    const worker = new RelayWorker(db, {
+      name: 'upgrade',
+      concurrency: 5,
+      pollIntervalMs: 20,
+      heartbeatIntervalMs: 100,
+      reaperIntervalMs: 100,
+      renewIntervalMs: 100,
+      shutdownDeadlineMs: 500,
+    });
+    await worker.start();
+    const until = async (cond: () => Promise<boolean>, ms: number) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end && !(await cond()))
+        await new Promise((r) => setTimeout(r, 50));
+    };
+    try {
+      const ids = docs.map((d) => d.id);
+      const allDone = async () =>
+        (await db
+          .collection('jobs')
+          .countDocuments({ id: { $in: ids }, status: 'completed' })) ===
+        ids.length;
+      await until(allDone, 30000);
+      expect(await allDone()).toBe(true);
+      // Slot release runs after the fenced write; give it time before asserting.
+      await until(
+        async () =>
+          (await db.collection('queues').findOne({ id: queue.id }))
+            ?.running_count === 0,
+        10000,
+      );
+    } finally {
+      await worker.stop();
+    }
+    for (const q of await db.collection('queues').find({}).toArray()) {
+      expect(q.running_count).toBe(0);
+    }
   });
 });

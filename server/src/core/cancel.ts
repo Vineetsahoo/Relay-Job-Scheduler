@@ -16,12 +16,17 @@ import { releaseSlotForJob } from './slots';
  *
  * The status can change between our read and our write (claimed, finished,
  * reaped). A missed write re-reads and retries, at most MAX_TRIES times, then
- * reports 'not_cancellable'. 'claimed' is a legacy status never written by v2
+ * re-reads once more: a truly non-cancellable status gives 'not_cancellable',
+ * otherwise it throws Error('cancel contention') (the route answers 409 retry).
+ *
+ * Limitation (best-effort): if the process dies after the job write but before
+ * the follow-ups, the execution row stays 'running' and the slot is left to the
+ * reaper's slot repair. The request may also already have been delivered. 'claimed' is a legacy status never written by v2
  * and is deliberately not cancellable.
  */
 
 const PRE_RUN = ['scheduled', 'queued', 'retrying'];
-const MAX_TRIES = 3;
+const MAX_TRIES = 5;
 
 export async function cancelJob(db: Db, jobId: string): Promise<'cancelled' | 'not_cancellable'> {
   const jobs = db.collection('jobs');
@@ -68,7 +73,9 @@ export async function cancelJob(db: Db, jobId: string): Promise<'cancelled' | 'n
 
     return 'not_cancellable';
   }
-  return 'not_cancellable';
+  const last = await jobs.findOne({ id: jobId }, { projection: { status: 1 } });
+  if (!last || ![...PRE_RUN, 'running'].includes(last.status as string)) return 'not_cancellable';
+  throw new Error('cancel contention');
 }
 
 async function log(db: Db, jobId: string, executionId: string | null, message: string): Promise<void> {

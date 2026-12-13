@@ -82,6 +82,22 @@ describe('cancelJob', () => {
     expect((await getJob(job.id))!.status).toBe('cancelled');
   });
 
+  it('writes a job_logs row after a running cancel', async () => {
+    const { job, claimed } = await runningSetup();
+    await cancelJob(db, job.id);
+    const logs = await db.collection('job_logs').find({ job_id: job.id }).toArray();
+    expect(logs).toHaveLength(1);
+    expect(logs[0].execution_id).toBe(claimed.execution_id);
+  });
+
+  it('cancel after reclaim (new fence) cancels the new attempt; stale worker is fenced out', async () => {
+    const { queue, job, claimed } = await runningSetup();
+    await db.collection('jobs').updateOne({ id: job.id }, { $set: { status: 'queued', lease_owner: null }, $inc: { fence: 1 } });
+    expect(await cancelJob(db, job.id)).toBe('cancelled');
+    expect(await finishAttempt(db, claimed, { kind: 'completed', result: 1 })).toBe('fenced_out');
+    expect(await runningCount(queue.id)).toBe(0);
+  });
+
   it('a second cancel is not_cancellable and does not double-release the slot', async () => {
     const { queue, job } = await runningSetup();
     expect(await cancelJob(db, job.id)).toBe('cancelled');

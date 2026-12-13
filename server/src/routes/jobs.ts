@@ -312,7 +312,15 @@ router.post(
     await assertJobAccess(req.user!.id, req.params.id);
 
     const db = getDb();
-    const outcome = await cancelJob(db, req.params.id);
+    let outcome: 'cancelled' | 'not_cancellable';
+    try {
+      outcome = await cancelJob(db, req.params.id);
+    } catch (err) {
+      if (err instanceof Error && err.message === 'cancel contention') {
+        throw new ApiError(409, 'Job is changing state, retry');
+      }
+      throw err;
+    }
     const result = await db.collection('jobs').findOne({ id: req.params.id });
     if (outcome !== 'cancelled') {
       throw new ApiError(409, `Job cannot be cancelled in status ${result?.status ?? 'unknown'}`);

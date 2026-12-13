@@ -97,7 +97,7 @@ PATCH /api/queues/:id
 | GET | `/api/jobs?queue_id=&status=&page=&limit=` | List jobs, filtered + paginated |
 | GET | `/api/jobs/:id` | Job detail, including executions and logs |
 | POST | `/api/jobs/:id/retry` | Manually requeue a failed / dead-lettered / cancelled job |
-| POST | `/api/jobs/:id/cancel` | Cancel a job that hasn't started running yet |
+| POST | `/api/jobs/:id/cancel` | Cancel a scheduled, queued, retrying or running job (running cancel is best-effort: the HTTP request may already have been delivered) |
 
 **Immediate job:**
 ```json

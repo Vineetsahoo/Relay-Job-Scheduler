@@ -17,18 +17,32 @@ import { releaseSlotForJob } from './slots';
  * The status can change between our read and our write (claimed, finished,
  * reaped). A missed write re-reads and retries, at most MAX_TRIES times, then
  * re-reads once more: a truly non-cancellable status gives 'not_cancellable',
- * otherwise it throws Error('cancel contention') (the route answers 409 retry).
+ * otherwise it throws CancelContentionError (the route answers 409 retry).
  *
  * Limitation (best-effort): if the process dies after the job write but before
  * the follow-ups, the execution row stays 'running' and the slot is left to the
- * reaper's slot repair. The request may also already have been delivered. 'claimed' is a legacy status never written by v2
- * and is deliberately not cancellable.
+ * reaper's slot repair. The request may also already have been delivered.
+ *
+ * 'claimed' is a legacy status never written by v2 and is deliberately not
+ * cancellable.
  */
+
+/** Thrown when the job kept changing state under us; callers should retry. */
+export class CancelContentionError extends Error {
+  constructor() {
+    super('cancel contention');
+    this.name = 'CancelContentionError';
+  }
+}
 
 const PRE_RUN = ['scheduled', 'queued', 'retrying'];
 const MAX_TRIES = 5;
 
-export async function cancelJob(db: Db, jobId: string): Promise<'cancelled' | 'not_cancellable'> {
+export async function cancelJob(
+  db: Db,
+  jobId: string,
+  hooks: { beforeWrite?: () => Promise<void> } = {}
+): Promise<'cancelled' | 'not_cancellable'> {
   const jobs = db.collection('jobs');
   for (let i = 0; i < MAX_TRIES; i++) {
     const job = await jobs.findOne(
@@ -37,6 +51,7 @@ export async function cancelJob(db: Db, jobId: string): Promise<'cancelled' | 'n
     );
     if (!job) return 'not_cancellable';
     const status = job.status as string;
+    await hooks.beforeWrite?.();
     const set = { status: 'cancelled', lease_owner: null, lease_expires_at: null, updated_at: '$$NOW' };
 
     if (PRE_RUN.includes(status)) {
@@ -75,7 +90,7 @@ export async function cancelJob(db: Db, jobId: string): Promise<'cancelled' | 'n
   }
   const last = await jobs.findOne({ id: jobId }, { projection: { status: 1 } });
   if (!last || ![...PRE_RUN, 'running'].includes(last.status as string)) return 'not_cancellable';
-  throw new Error('cancel contention');
+  throw new CancelContentionError();
 }
 
 async function log(db: Db, jobId: string, executionId: string | null, message: string): Promise<void> {

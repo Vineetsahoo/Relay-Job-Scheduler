@@ -1,11 +1,11 @@
 import { Db } from 'mongodb';
 import { startTestDb, resetDb, stopTestDb } from '../helpers/db';
 import { makeOrgProjectQueue, makeJob } from '../helpers/factories';
-import { reserveSlot } from '../../src/core/slots';
+import { reserveSlot, releaseSlotForJob } from '../../src/core/slots';
 import { claimJob } from '../../src/core/claim';
 import { renewLease } from '../../src/core/lease';
 import { finishAttempt } from '../../src/core/attempt';
-import { cancelJob } from '../../src/core/cancel';
+import { cancelJob, CancelContentionError } from '../../src/core/cancel';
 
 describe('cancelJob', () => {
   let db: Db;
@@ -92,10 +92,29 @@ describe('cancelJob', () => {
 
   it('cancel after reclaim (new fence) cancels the new attempt; stale worker is fenced out', async () => {
     const { queue, job, claimed } = await runningSetup();
-    await db.collection('jobs').updateOne({ id: job.id }, { $set: { status: 'queued', lease_owner: null }, $inc: { fence: 1 } });
+    // Requeue as the reaper would: fenced release of the first attempt's slot.
+    await db.collection('jobs').updateOne({ id: job.id }, { $set: { status: 'queued', lease_owner: null, run_at: new Date(Date.now() - 1000) } });
+    await releaseSlotForJob(db, queue.id, job.id);
+    const reservation = (await reserveSlot(db, queue.id, 'w2'))!;
+    const second = (await claimJob(db, queue.id, 'w2', reservation))!;
+    expect(second.fence).toBe(claimed.fence + 1);
+    expect(await runningCount(queue.id)).toBe(1);
     expect(await cancelJob(db, job.id)).toBe('cancelled');
     expect(await finishAttempt(db, claimed, { kind: 'completed', result: 1 })).toBe('fenced_out');
+    expect(await finishAttempt(db, second, { kind: 'completed', result: 1 })).toBe('fenced_out');
     expect(await runningCount(queue.id)).toBe(0);
+    expect((await getJob(job.id))!.status).toBe('cancelled');
+  });
+
+  it('throws CancelContentionError when the fence keeps changing under it', async () => {
+    const { job } = await runningSetup();
+    await expect(
+      cancelJob(db, job.id, {
+        beforeWrite: async () => {
+          await db.collection('jobs').updateOne({ id: job.id }, { $inc: { fence: 1 } });
+        },
+      })
+    ).rejects.toBeInstanceOf(CancelContentionError);
   });
 
   it('a second cancel is not_cancellable and does not double-release the slot', async () => {

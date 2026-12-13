@@ -184,6 +184,19 @@ describe('claimJob', () => {
       expect(exec).toMatchObject({ status: 'failed', error: 'cancelled' });
     });
 
+    it('cancel between the running write and the reservation attach', async () => {
+      const queue = await newQueue();
+      const job = await makeJob(db, queue.id, { run_at: past() });
+      const reservation = (await reserveSlot(db, queue.id, 'w1'))!;
+      const res = await claimJob(db, queue.id, 'w1', reservation, {
+        beforeAttach: async () => {
+          expect(await cancelJob(db, job.id)).toBe('cancelled');
+        },
+      });
+      expect(res).toBeNull();
+      await assertClean(queue.id, job.id);
+    });
+
     it('cancel between the execution insert and the re-check', async () => {
       const queue = await newQueue();
       const job = await makeJob(db, queue.id, { run_at: past() });

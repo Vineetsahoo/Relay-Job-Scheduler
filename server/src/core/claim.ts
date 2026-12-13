@@ -65,6 +65,7 @@ export async function claimJob(
   );
   if (!job) return null;
 
+  await deps.beforeAttach?.();
   const attached = await attachReservation(db, reservationId, job.id);
   if (!attached) {
     await putBack(db, job.id, job.fence);
@@ -120,6 +121,8 @@ export interface ExecutionInsert {
 /** Test seam: lets tests make the execution-row insert fail. */
 export interface ClaimDeps {
   insertExecution?: (db: Db, row: ExecutionInsert) => Promise<void>;
+  /** Runs after the running write, before the reservation attach. */
+  beforeAttach?: () => Promise<void>;
   /** Runs after the execution insert, before the still-running re-check. */
   beforeRecheck?: () => Promise<void>;
 }

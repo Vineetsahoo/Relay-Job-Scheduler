@@ -6,7 +6,7 @@ import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertQueueAccess } from './queues';
 import { buildJobDoc, resolveQueueDefaults, resolveJobTimeoutMs } from '../core/jobDoc';
-import { cancelJob } from '../core/cancel';
+import { cancelJob, CancelContentionError } from '../core/cancel';
 import { getPageParams, paginatedResponse } from '../utils/pagination';
 
 const router = Router();
@@ -316,7 +316,7 @@ router.post(
     try {
       outcome = await cancelJob(db, req.params.id);
     } catch (err) {
-      if (err instanceof Error && err.message === 'cancel contention') {
+      if (err instanceof CancelContentionError) {
         throw new ApiError(409, 'Job is changing state, retry');
       }
       throw err;

@@ -6,6 +6,7 @@ import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertQueueAccess } from './queues';
 import { buildJobDoc, resolveQueueDefaults, resolveJobTimeoutMs } from '../core/jobDoc';
+import { cancelJob } from '../core/cancel';
 import { getPageParams, paginatedResponse } from '../utils/pagination';
 
 const router = Router();
@@ -304,21 +305,17 @@ router.post(
   })
 );
 
-// POST /api/jobs/:id/cancel — cancel a job that hasn't started running yet
+// POST /api/jobs/:id/cancel — cancel a scheduled, queued, retrying or running job
 router.post(
   '/:id/cancel',
   asyncHandler(async (req, res) => {
     await assertJobAccess(req.user!.id, req.params.id);
 
     const db = getDb();
-    const result = await db.collection('jobs').findOneAndUpdate(
-      { id: req.params.id, status: { $in: ['queued', 'scheduled', 'retrying'] } },
-      { $set: { status: 'cancelled', updated_at: new Date() } },
-      { returnDocument: 'after' }
-    );
-
-    if (!result) {
-      throw new ApiError(400, 'Job cannot be cancelled in its current status');
+    const outcome = await cancelJob(db, req.params.id);
+    const result = await db.collection('jobs').findOne({ id: req.params.id });
+    if (outcome !== 'cancelled') {
+      throw new ApiError(409, `Job cannot be cancelled in status ${result?.status ?? 'unknown'}`);
     }
     const { _id, ...data } = result as any;
     res.json(data);

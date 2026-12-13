@@ -6,6 +6,7 @@ import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertQueueAccess } from './queues';
 import { buildJobDoc, resolveQueueDefaults, resolveJobTimeoutMs } from '../core/jobDoc';
+import { insertJob, insertJobs } from '../core/createJobs';
 import { cancelJob, CancelContentionError } from '../core/cancel';
 import { getPageParams, paginatedResponse } from '../utils/pagination';
 
@@ -51,17 +52,6 @@ router.post(
 
     const db = getDb();
 
-    if (body.idempotency_key) {
-      const existing = await db.collection('jobs').findOne({
-        queue_id: body.queue_id,
-        idempotency_key: body.idempotency_key,
-      });
-      if (existing) {
-        const { _id, ...data } = existing as any;
-        return res.status(200).json({ ...data, deduplicated: true });
-      }
-    }
-
     const runAt = resolveRunAt(body.run_at, body.delay_seconds);
     const defaults = await resolveQueueDefaults(db, body.queue_id);
     const job = buildJobDoc({
@@ -75,8 +65,9 @@ router.post(
       timeoutMs: resolveJobTimeoutMs(body.type, body.payload, body.timeout_seconds, defaults.queueDefaultTimeoutSec),
     });
 
-    await db.collection('jobs').insertOne(job);
-    const { _id, ...data } = job as any;
+    const { job: result, deduplicated } = await insertJob(db, job);
+    const { _id, ...data } = result as any;
+    if (deduplicated) return res.status(200).json({ ...data, deduplicated: true });
     res.status(201).json(data);
   })
 );
@@ -92,6 +83,7 @@ const batchJobSchema = z.object({
         type: z.string().min(1).max(100),
         payload: z.record(z.any()).default({}),
         priority: z.number().int().default(0),
+        idempotency_key: z.string().max(255).optional(),
       })
     )
     .min(1)
@@ -114,6 +106,7 @@ router.post(
         type: j.type,
         payload: j.payload,
         priority: j.priority,
+        idempotencyKey: j.idempotency_key,
         runAt: now,
         retry: defaults.retry,
         timeoutMs: resolveJobTimeoutMs(j.type, j.payload, undefined, defaults.queueDefaultTimeoutSec),
@@ -121,9 +114,12 @@ router.post(
       })
     );
 
-    await db.collection('jobs').insertMany(jobs);
-    const inserted = jobs.map(({ _id, ...j }: any) => j);
-    res.status(201).json({ batch_id: batchId, count: inserted.length, jobs: inserted });
+    const results = await insertJobs(db, jobs);
+    const rows = results.map(({ job, deduplicated }) => {
+      const { _id, ...j } = job as any;
+      return { ...j, deduplicated };
+    });
+    res.status(201).json({ batch_id: batchId, count: rows.length, jobs: rows });
   })
 );
 

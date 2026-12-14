@@ -149,6 +149,17 @@ describe('indexes and migrations', () => {
     });
   });
 
+  it('creates a slot reservation for each v1 running job, once', async () => {
+    const { queue } = await makeOrgProjectQueue(db);
+    const job = await makeJob(db, queue.id, { status: 'running', claimed_by: 'w-old' });
+    await runMigrations(db);
+    await runMigrations(db);
+    const res = await db.collection('queue_slot_reservations').find({ queue_id: queue.id }).toArray();
+    expect(res).toHaveLength(1);
+    expect(res[0]).toMatchObject({ job_id: job.id, worker_id: 'w-old' });
+    expect((await db.collection('queues').findOne({ id: queue.id }))?.running_count).toBe(1);
+  });
+
   it('project key reset (spec 6.8)', async () => {
     // Two projects: unsetting api_key while the unique index existed would collide on null.
     const one = await makeOrgProjectQueue(db);
@@ -280,8 +291,7 @@ describe('indexes and migrations', () => {
     } finally {
       await worker.stop();
     }
-    for (const q of await db.collection('queues').find({}).toArray()) {
-      expect(q.running_count).toBe(0);
-    }
+    expect((await db.collection('queues').findOne({ id: queue.id }))?.running_count, 'migrated queue running_count').toBe(0);
+    expect(await db.collection('queue_slot_reservations').countDocuments({}), 'leftover reservations').toBe(0);
   });
 });

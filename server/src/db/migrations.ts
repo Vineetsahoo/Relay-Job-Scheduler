@@ -1,3 +1,4 @@
+import { v4 as uuidv4 } from 'uuid';
 import { Db } from 'mongodb';
 import { dropIndexIfExists, ensureIndexes } from './indexes';
 
@@ -129,6 +130,28 @@ async function backfillQueues(db: Db): Promise<void> {
   const missing = await queues.find({ running_count: null }, { projection: { id: 1 } }).toArray();
   for (const q of missing) {
     await queues.updateOne({ id: q.id, running_count: null }, { $set: { running_count: byQueue.get(q.id) ?? 0 } });
+  }
+  // Slot invariant (slots.ts): every unit of running_count is backed by one reservation.
+  // v1 running jobs have none, so the reaper's release (delete-then-decrement) would
+  // never decrement and the counter would leak. Idempotent: keyed by job and queue.
+  const running = await db
+    .collection('jobs')
+    .find({ status: 'running' }, { projection: { id: 1, queue_id: 1, claimed_by: 1 } })
+    .toArray();
+  for (const j of running) {
+    await db.collection('queue_slot_reservations').updateOne(
+      { job_id: j.id, queue_id: j.queue_id },
+      [
+        {
+          $set: {
+            id: { $ifNull: ['$id', { $literal: uuidv4() }] },
+            worker_id: { $ifNull: ['$worker_id', { $literal: j.claimed_by ?? 'v1-migrated' }] },
+            reserved_at: { $ifNull: ['$reserved_at', '$$NOW'] },
+          },
+        },
+      ],
+      { upsert: true }
+    );
   }
   await queues.updateMany({ rate_limit: { $exists: false } }, { $set: { rate_limit: null } });
   await queues.updateMany(

@@ -22,6 +22,26 @@ export interface RetrySnapshot {
   max_attempts: number;
 }
 
+/** A cron template in the `scheduled_jobs` collection. */
+export interface ScheduledJobDoc {
+  id: string;
+  queue_id: string;
+  name: string;
+  cron_expression: string;
+  /** IANA zone the expression is evaluated in. Missing on pre-v2 rows, which mean UTC. */
+  timezone: string;
+  job_type: string;
+  payload: Record<string, any>;
+  /** Overrides the queue priority when set. */
+  priority?: number;
+  /** Overrides the queue retry policy when set. */
+  retry?: RetrySnapshot;
+  is_active: boolean;
+  last_run_at: Date | null;
+  next_run_at: Date;
+  created_at: Date;
+}
+
 export interface JobDoc {
   id: string;
   queue_id: string;

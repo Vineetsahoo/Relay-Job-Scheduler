@@ -317,6 +317,7 @@ async function seed() {
           queue_id: queueIdMap[s.queue],
           name: s.name,
           cron_expression: s.cron,
+          timezone: 'UTC',
           job_type: s.type,
           payload: payload(s.type),
           is_active: s.active,

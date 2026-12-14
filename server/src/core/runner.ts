@@ -10,6 +10,7 @@ import { AttemptOutcome, finishAttempt } from './attempt';
 import { renewLease, renewIntervalMs } from './lease';
 import { reapExpiredLeases, repairSlots } from './reaper';
 import { DEFAULT_TIMEOUT_MS } from './constants';
+import { materializeDue } from './cron';
 
 /**
  * RelayWorker: the poll / execute / shutdown loop (spec 6.2, 6.3, 6.5, B5, B11, R3, R6).
@@ -55,9 +56,9 @@ export const rateLimitHooks = {
   refundToken: async (_db: Db, _queue: Record<string, any>): Promise<void> => undefined,
 };
 
-/** TEMPORARY STUB: Task 3.1 replaces this with core/cron.ts materializeDue. Does nothing. */
+/** Seam for the scheduler pass, so tests can swap it. Errors are caught by `tick`. */
 export const cronHooks = {
-  materializeDue: async (_db: Db): Promise<void> => undefined,
+  materializeDue: (db: Db): Promise<unknown> => materializeDue(db),
 };
 
 interface ActiveAttempt {

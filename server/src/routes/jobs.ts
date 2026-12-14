@@ -1,12 +1,12 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { v4 as uuidv4 } from 'uuid';
-import parser from 'cron-parser';
 import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertQueueAccess } from './queues';
 import { buildJobDoc, resolveQueueDefaults, resolveJobTimeoutMs } from '../core/jobDoc';
 import { insertJob, insertJobs } from '../core/createJobs';
+import { nextTick, validateCron } from '../core/cron';
 import { cancelJob, CancelContentionError } from '../core/cancel';
 import { getPageParams, paginatedResponse } from '../utils/pagination';
 
@@ -130,6 +130,16 @@ const recurringSchema = z.object({
   queue_id: z.string().uuid(),
   name: z.string().min(1).max(255),
   cron_expression: z.string().min(1),
+  timezone: z.string().min(1).default('UTC'),
+  priority: z.number().int().optional(),
+  retry: z
+    .object({
+      strategy: z.enum(['fixed', 'linear', 'exponential']),
+      base_delay_seconds: z.number().int().min(0),
+      max_delay_seconds: z.number().int().min(0),
+      max_attempts: z.number().int().min(1).max(100),
+    })
+    .optional(),
   job_type: z.string().min(1).max(100),
   payload: z.record(z.any()).default({}),
 });
@@ -140,12 +150,9 @@ router.post(
     const body = recurringSchema.parse(req.body);
     await assertQueueAccess(req.user!.id, body.queue_id);
 
-    let nextRun: Date;
-    try {
-      nextRun = parser.parseExpression(body.cron_expression, { utc: true }).next().toDate();
-    } catch {
-      throw new ApiError(400, `Invalid cron expression: ${body.cron_expression}`);
-    }
+    const check = validateCron(body.cron_expression, body.timezone);
+    if (!check.ok) throw new ApiError(400, check.error);
+    const nextRun = nextTick(body.cron_expression, body.timezone, new Date());
 
     const db = getDb();
     const scheduledJob = {
@@ -153,8 +160,11 @@ router.post(
       queue_id: body.queue_id,
       name: body.name,
       cron_expression: body.cron_expression,
+      timezone: body.timezone,
       job_type: body.job_type,
       payload: body.payload,
+      ...(body.priority !== undefined && { priority: body.priority }),
+      ...(body.retry && { retry: body.retry }),
       is_active: true,
       last_run_at: null,
       next_run_at: nextRun,

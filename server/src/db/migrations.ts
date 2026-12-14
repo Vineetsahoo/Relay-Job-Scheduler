@@ -136,7 +136,10 @@ async function backfillQueues(db: Db): Promise<void> {
   // never decrement and the counter would leak. Idempotent: keyed by job and queue.
   const running = await db
     .collection('jobs')
-    .find({ status: 'running' }, { projection: { id: 1, queue_id: 1, claimed_by: 1 } })
+    // Only v1-origin jobs (no lease yet). A live v2 job is 'running' too, possibly before its
+    // reservation is attached; it must not get a second one. Must run before the lease-expiry
+    // step in runMigrations, which gives v1 jobs a lease.
+    .find({ status: 'running', lease_expires_at: null }, { projection: { id: 1, queue_id: 1, claimed_by: 1 } })
     .toArray();
   for (const j of running) {
     await db.collection('queue_slot_reservations').updateOne(

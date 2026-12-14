@@ -160,6 +160,27 @@ describe('indexes and migrations', () => {
     expect((await db.collection('queues').findOne({ id: queue.id }))?.running_count).toBe(1);
   });
 
+  it('leaves a live v2 running job and its reservation untouched', async () => {
+    const { queue } = await makeOrgProjectQueue(db, { queue: { running_count: 1 } });
+    const job = await makeJob(db, queue.id, {
+      status: 'running',
+      fence: 1,
+      lease_owner: 'w-v2',
+      lease_expires_at: new Date(Date.now() + 60_000),
+    });
+    await db.collection('queue_slot_reservations').insertOne({
+      id: 'res-v2',
+      queue_id: queue.id,
+      worker_id: 'w-v2',
+      job_id: job.id,
+      reserved_at: new Date(),
+    });
+    await runMigrations(db);
+    const res = await db.collection('queue_slot_reservations').find({ queue_id: queue.id }).toArray();
+    expect(res.map((r) => r.id)).toEqual(['res-v2']);
+    expect((await db.collection('queues').findOne({ id: queue.id }))?.running_count).toBe(1);
+  });
+
   it('project key reset (spec 6.8)', async () => {
     // Two projects: unsetting api_key while the unique index existed would collide on null.
     const one = await makeOrgProjectQueue(db);

@@ -57,10 +57,22 @@ describe('contention and crash recovery', () => {
     return w;
   };
 
-  it('3 workers, 200 sleep(5ms) jobs across 3 queues with limits 1/2/3', async () => {
+  it('3 workers, 200 sleep(25ms) jobs across 3 queues with limits 1/2/3', async () => {
+    // In-handler counters per queue: the handler's own view of concurrency, independent of the DB.
+    const inflight = new Map<string, number>();
+    const peak = new Map<string, number>();
     registerHandler('c_sleep', async (ctx) => {
-      await sleep(5, ctx.signal);
-      return { result: { ok: true } };
+      const q = ctx.payload.q as string;
+      const n = (inflight.get(q) ?? 0) + 1;
+      inflight.set(q, n);
+      peak.set(q, Math.max(peak.get(q) ?? 0, n));
+      try {
+        // 25ms (not 5ms) so overlapping claims across workers can really reach the limit.
+        await sleep(25, ctx.signal);
+        return { result: { ok: true } };
+      } finally {
+        inflight.set(q, (inflight.get(q) ?? 1) - 1);
+      }
     });
     const limits = [1, 2, 3];
     const queues: any[] = [];
@@ -74,6 +86,7 @@ describe('contention and crash recovery', () => {
     for (let i = 0; i < 200; i++) {
       const job = await makeJob(db, queues[i % 3].id, {
         type: 'c_sleep',
+        payload: { q: queues[i % 3].id },
         retry: RETRY,
         run_at: new Date(Date.now() - 1000),
       });
@@ -81,20 +94,23 @@ describe('contention and crash recovery', () => {
     }
 
     const maxSeen = new Map<string, number>(queues.map((q) => [q.id, 0]));
+    const samplerErrors: unknown[] = [];
     let sampling = true;
-    let inflight: Promise<void> | undefined;
+    let samplePromise: Promise<void> | undefined;
     const sampler = setInterval(() => {
-      if (!sampling || inflight) return;
-      inflight = (async () => {
+      if (!sampling || samplePromise) return;
+      samplePromise = (async () => {
         const rows = await db
           .collection('jobs')
           .aggregate([{ $match: { status: 'running' } }, { $group: { _id: '$queue_id', n: { $sum: 1 } } }])
           .toArray();
         for (const r of rows) maxSeen.set(r._id as string, Math.max(maxSeen.get(r._id as string) ?? 0, r.n));
       })()
-        .catch(() => undefined)
+        .catch((err) => {
+          samplerErrors.push(err);
+        })
         .finally(() => {
-          inflight = undefined;
+          samplePromise = undefined;
         });
     }, 10);
 
@@ -105,9 +121,15 @@ describe('contention and crash recovery', () => {
     } finally {
       sampling = false;
       clearInterval(sampler);
-      await inflight;
+      await samplePromise;
     }
 
+    expect(samplerErrors).toEqual([]);
+    // Handler-side peak: never above the limit, and it must reach it (else the check is vacuous).
+    queues.forEach((q, i) => {
+      expect(peak.get(q.id)).toBe(limits[i]);
+    });
+    // Second check: the DB view of running jobs.
     queues.forEach((q, i) => expect(maxSeen.get(q.id)!).toBeLessThanOrEqual(limits[i]));
     // Sanity: the sampler really observed work.
     expect(Math.max(...maxSeen.values())).toBeGreaterThan(0);

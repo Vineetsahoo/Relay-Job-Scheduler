@@ -107,4 +107,20 @@ describe('nextTick through the fall-back repeat', () => {
       '2026-11-01T07:00:00.000Z',
     ]);
   });
+
+  it.each([['0 * * * *'], ['30 * * * *']])('%s keeps real-time ticks through the repeated hour', (expr) => {
+    const minute = expr.startsWith('0') ? '00' : '30';
+    const ticks: string[] = [];
+    let cur = new Date('2026-11-01T03:59:00Z');
+    for (let i = 0; i < 4; i++) {
+      cur = nextTick(expr, 'America/New_York', cur);
+      ticks.push(cur.toISOString());
+    }
+    expect(ticks).toEqual([
+      `2026-11-01T04:${minute}:00.000Z`,
+      `2026-11-01T05:${minute}:00.000Z`,
+      `2026-11-01T06:${minute}:00.000Z`,
+      `2026-11-01T07:${minute}:00.000Z`,
+    ]);
+  });
 });

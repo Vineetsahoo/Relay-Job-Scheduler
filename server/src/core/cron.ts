@@ -49,12 +49,16 @@ function localKey(d: Date, timezone: string): string {
 
 /**
  * First tick strictly after `after`. When clocks fall back, the same local time
- * occurs twice; a candidate whose local date-time equals that of the previous tick
- * is that repeat and is skipped. Comparing the full local date-time (not just the
- * time of day) keeps sub-hourly expressions ticking normally through the repeat.
+ * occurs twice. Rule: if the hour field pins specific hours (not all 24), a
+ * candidate whose local date-time equals the previous tick's is the repeat and is
+ * skipped, so a fixed-hour job fires once. If the hour field matches every hour
+ * (`*`, `*\/1`) the schedule is a real-time cadence and is never deduped, so
+ * `0 * * * *` keeps firing each real hour. Comparing the full local date-time
+ * (not just the time of day) also keeps sub-hourly expressions ticking normally.
  */
 export function nextTick(expr: string, timezone: string, after: Date): Date {
   const opts = { tz: timezone };
+  const dedupe = parser.parseExpression(expr, opts).fields.hour.length < 24;
   let prev: Date | undefined;
   try {
     // Last tick at or before `after`, so a repeat right after it is recognised.
@@ -69,7 +73,7 @@ export function nextTick(expr: string, timezone: string, after: Date): Date {
   for (let i = 0; i < 10; i++) {
     const next = it.next().toDate();
     if (next.getTime() <= after.getTime()) continue;
-    if (prev && localKey(next, timezone) === localKey(prev, timezone)) {
+    if (dedupe && prev && localKey(next, timezone) === localKey(prev, timezone)) {
       prev = next;
       continue;
     }

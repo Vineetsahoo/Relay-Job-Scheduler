@@ -22,16 +22,58 @@ import { insertJob } from './createJobs';
 /** Counter for Task 7.1 to expose as relay_template_errors. */
 export const cronStats = { templateErrors: 0 };
 
-const MAX_HORIZON_MS = 366 * 24 * 60 * 60 * 1000;
+// A leap-day schedule (0 0 29 2 *) can be up to 4 years out; allow that plus slack.
+const MAX_HORIZON_MS = (4 * 366 + 10) * 24 * 60 * 60 * 1000;
 
 export type CronValidation = { ok: true } | { ok: false; error: string };
 
-/** First tick strictly after `after`. DST repeats are skipped by requiring next > after. */
+const localFormatters = new Map<string, Intl.DateTimeFormat>();
+
+/** Local wall-clock date and time (to the minute) in `timezone`, e.g. "2026-11-01 01:30". */
+function localKey(d: Date, timezone: string): string {
+  let f = localFormatters.get(timezone);
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    localFormatters.set(timezone, f);
+  }
+  return f.format(d);
+}
+
+/**
+ * First tick strictly after `after`. When clocks fall back, the same local time
+ * occurs twice; a candidate whose local date-time equals that of the previous tick
+ * is that repeat and is skipped. Comparing the full local date-time (not just the
+ * time of day) keeps sub-hourly expressions ticking normally through the repeat.
+ */
 export function nextTick(expr: string, timezone: string, after: Date): Date {
-  const it = parser.parseExpression(expr, { currentDate: after, tz: timezone });
+  const opts = { tz: timezone };
+  let prev: Date | undefined;
+  try {
+    // Last tick at or before `after`, so a repeat right after it is recognised.
+    prev = parser
+      .parseExpression(expr, { ...opts, currentDate: new Date(after.getTime() + 1) })
+      .prev()
+      .toDate();
+  } catch {
+    prev = undefined;
+  }
+  const it = parser.parseExpression(expr, { ...opts, currentDate: after });
   for (let i = 0; i < 10; i++) {
     const next = it.next().toDate();
-    if (next.getTime() > after.getTime()) return next;
+    if (next.getTime() <= after.getTime()) continue;
+    if (prev && localKey(next, timezone) === localKey(prev, timezone)) {
+      prev = next;
+      continue;
+    }
+    return next;
   }
   throw new Error(`No tick after ${after.toISOString()} for "${expr}" in ${timezone}`);
 }
@@ -41,7 +83,7 @@ export function catchUpNext(expr: string, timezone: string, from: Date, now: Dat
   return nextTick(expr, timezone, now.getTime() > from.getTime() ? now : from);
 }
 
-/** Rejects unknown zones, malformed expressions and ones with no run in the next 366 days. */
+/** Rejects unknown zones, malformed expressions and ones with no run in the next ~4 years. */
 export function validateCron(expr: string, timezone = 'UTC'): CronValidation {
   try {
     new Intl.DateTimeFormat(undefined, { timeZone: timezone });
@@ -52,7 +94,7 @@ export function validateCron(expr: string, timezone = 'UTC'): CronValidation {
   try {
     const next = nextTick(expr, timezone, now);
     if (next.getTime() - now.getTime() > MAX_HORIZON_MS) {
-      return { ok: false, error: `Cron expression never fires within a year: ${expr}` };
+      return { ok: false, error: `Cron expression never fires within 4 years: ${expr}` };
     }
   } catch {
     return { ok: false, error: `Invalid cron expression: ${expr}` };

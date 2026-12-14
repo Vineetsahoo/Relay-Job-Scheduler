@@ -133,6 +133,20 @@ describe('cron materialization', () => {
     expect(after!.next_run_at.toISOString()).toBe('2026-01-16T14:00:00.000Z');
   });
 
+  it('fall-back repeat: a late pass then a pass in the repeated hour creates one job (2026-11-01)', async () => {
+    const { queue } = await makeOrgProjectQueue(db);
+    const t = await makeTemplate(queue.id, {
+      cron_expression: '30 1 * * *',
+      timezone: 'America/New_York',
+      next_run_at: new Date('2026-11-01T05:30:00Z'),
+    });
+    expect(await materializeDue(db, new Date('2026-11-01T06:10:00Z'))).toEqual({ created: 1, deduped: 0, errors: 0 });
+    expect(await materializeDue(db, new Date('2026-11-01T06:35:00Z'))).toEqual({ created: 0, deduped: 0, errors: 0 });
+    expect(await jobsOf(t.id)).toHaveLength(1);
+    const after = await db.collection('scheduled_jobs').findOne({ id: t.id });
+    expect(after!.next_run_at.toISOString()).toBe('2026-11-02T06:30:00.000Z');
+  });
+
   it('invalid template counted as error, others still materialize', async () => {
     const { queue } = await makeOrgProjectQueue(db);
     const bad = await makeTemplate(queue.id, { cron_expression: 'garbage', name: 'bad' });

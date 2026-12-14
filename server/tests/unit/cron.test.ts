@@ -11,6 +11,11 @@ describe('validateCron', () => {
     expect(r.ok).toBe(false);
   });
 
+  it('accepts a leap-day schedule but still rejects Feb 30', () => {
+    expect(validateCron('0 0 29 2 *')).toEqual({ ok: true });
+    expect(validateCron('0 0 30 2 *').ok).toBe(false);
+  });
+
   it('rejects garbage expressions', () => {
     const r = validateCron('not a cron');
     expect(r).toEqual({ ok: false, error: 'Invalid cron expression: not a cron' });
@@ -74,5 +79,32 @@ describe('catchUpNext', () => {
     const from = new Date('2026-01-01T00:05:00Z');
     const now = new Date('2026-01-01T00:00:00Z');
     expect(catchUpNext('* * * * *', 'UTC', from, now).toISOString()).toBe('2026-01-01T00:06:00.000Z');
+  });
+
+  it('fall-back: after the first 1:30 fired, skips the repeated 1:30 (2026-11-01)', () => {
+    const from = new Date('2026-11-01T05:30:00Z'); // 1:30 EDT
+    const now = new Date('2026-11-01T06:10:00Z');
+    expect(catchUpNext('30 1 * * *', 'America/New_York', from, now).toISOString()).toBe('2026-11-02T06:30:00.000Z');
+  });
+});
+
+describe('nextTick through the fall-back repeat', () => {
+  it('an every-15-minutes expression still ticks through the repeated hour', () => {
+    const ticks: string[] = [];
+    let cur = new Date('2026-11-01T05:00:00Z');
+    for (let i = 0; i < 8; i++) {
+      cur = nextTick('*/15 * * * *', 'America/New_York', cur);
+      ticks.push(cur.toISOString());
+    }
+    expect(ticks).toEqual([
+      '2026-11-01T05:15:00.000Z',
+      '2026-11-01T05:30:00.000Z',
+      '2026-11-01T05:45:00.000Z',
+      '2026-11-01T06:00:00.000Z',
+      '2026-11-01T06:15:00.000Z',
+      '2026-11-01T06:30:00.000Z',
+      '2026-11-01T06:45:00.000Z',
+      '2026-11-01T07:00:00.000Z',
+    ]);
   });
 });

@@ -291,7 +291,8 @@ describe('indexes and migrations', () => {
     } finally {
       await worker.stop();
     }
-    expect((await db.collection('queues').findOne({ id: queue.id }))?.running_count, 'migrated queue running_count').toBe(0);
-    expect(await db.collection('queue_slot_reservations').countDocuments({}), 'leftover reservations').toBe(0);
+    // The migrated queue's counter must return to 0, with no reservations left over.
+    expect((await db.collection('queues').findOne({ id: queue.id }))?.running_count).toBe(0);
+    expect(await db.collection('queue_slot_reservations').countDocuments({})).toBe(0);
   });
 });

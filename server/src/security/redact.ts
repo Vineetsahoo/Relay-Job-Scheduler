@@ -3,12 +3,13 @@
  *
  * Header values users supply for http jobs may carry credentials. Whenever
  * headers are returned by the API or written to logs, any header whose name
- * contains auth, token, key, secret or cookie (case-insensitive) has its value
+ * contains auth, token, key, secret, cookie, password, signature, session,
+ * credential, bearer or jwt (case-insensitive) has its value
  * replaced with a fixed mask. The mask is constant, so it leaks neither the
  * value nor its length. The input is never mutated and names are preserved.
  */
 
-const SENSITIVE_NAME = /auth|token|key|secret|cookie/i;
+const SENSITIVE_NAME = /auth|token|key|secret|cookie|password|signature|session|credential|bearer|jwt/i;
 const MASK = '••••';
 
 export function redactHeaders(h: Record<string, string>): Record<string, string> {

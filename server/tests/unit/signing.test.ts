@@ -97,4 +97,43 @@ describe('verifySignature', () => {
     expect(verifySignature(`v2=${good}`, 's', ts, body, ts)).toBe(false);
     expect(verifySignature(`v2=${good},v1=${good}`, 's', ts, body, ts)).toBe(true);
   });
+
+  it('is total: undefined, null and odd-typed inputs return false instead of throwing', () => {
+    const hdr = `v1=${good}`;
+    const calls: Array<() => boolean> = [
+      () => verifySignature(undefined as never, 's', ts, body, ts),
+      () => verifySignature(null as never, 's', ts, body, ts),
+      () => verifySignature(123 as never, 's', ts, body, ts),
+      () => verifySignature(hdr, undefined as never, ts, body, ts),
+      () => verifySignature(hdr, null as never, ts, body, ts),
+      () => verifySignature(hdr, {} as never, ts, body, ts),
+      () => verifySignature(hdr, 's', ts, undefined as never, ts),
+      () => verifySignature(hdr, 's', ts, null as never, ts),
+      () => verifySignature(hdr, 's', ts, { a: 1 } as never, ts),
+      () => verifySignature(hdr, 's', '1700000000' as never, body, ts),
+    ];
+    for (const call of calls) {
+      expect(call).not.toThrow();
+      expect(call()).toBe(false);
+    }
+  });
+
+  it('rejects an empty secret', () => {
+    expect(verifySignature(`v1=${createHmac('sha256', '').update(`${ts}.${body}`).digest('hex')}`, '', ts, body, ts)).toBe(
+      false,
+    );
+  });
+
+  it('tolerates extra = characters in an entry', () => {
+    expect(verifySignature(`v1=${good}=`, 's', ts, body, ts)).toBe(false);
+    expect(verifySignature(`v1==${good}`, 's', ts, body, ts)).toBe(false);
+    expect(verifySignature(`v1=${good}`, 's', ts, body, ts)).toBe(true);
+  });
+});
+
+describe('empty secrets', () => {
+  it('signBody and buildSignatureHeader throw on an empty secret', () => {
+    expect(() => signBody('', ts, '{}')).toThrow(/secret/);
+    expect(() => buildSignatureHeader(['ok', ''], ts, '{}')).toThrow(/secret/);
+  });
 });

@@ -26,6 +26,12 @@ describe('redactHeaders', () => {
     });
   });
 
+  it('also covers password, signature, session, credential, bearer and jwt names', () => {
+    const names = ['X-Password', 'X-Hub-Signature-256', 'X-Session-Id', 'X-Credential', 'X-Bearer', 'X-Jwt'];
+    const out = redactHeaders(Object.fromEntries(names.map((n) => [n, 'v'])));
+    expect(Object.values(out)).toEqual(names.map(() => '••••'));
+  });
+
   it('does not mutate its input and handles an empty record', () => {
     const input = { Authorization: 'x' };
     redactHeaders(input);

@@ -48,6 +48,23 @@ describe('userHeadersSchema', () => {
     expect(ok({ 'X-A': 'é'.repeat(4097) })).toBe(false);
   });
 
+  it('rejects NUL and other control characters except HTAB', () => {
+    expect(ok({ 'X-A': 'a\tb' })).toBe(true);
+    for (const c of ['\x00', '\x01', '\x08', '\x0b', '\x1f', '\x7f']) {
+      expect(ok({ 'X-A': `a${c}b` })).toBe(false);
+    }
+  });
+
+  it('caps header names at 256 characters', () => {
+    expect(ok({ ['X'.repeat(256)]: 'v' })).toBe(true);
+    expect(ok({ ['X'.repeat(257)]: 'v' })).toBe(false);
+  });
+
+  it('rejects case-insensitive duplicate names', () => {
+    expect(ok({ 'X-A': '1', 'x-a': '2' })).toBe(false);
+    expect(ok({ 'X-A': '1', 'X-B': '2' })).toBe(true);
+  });
+
   it('allows at most 50 headers', () => {
     const make = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`X-H${i}`, 'v']));
     expect(ok(make(50))).toBe(true);

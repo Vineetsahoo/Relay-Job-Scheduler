@@ -44,6 +44,13 @@ describe('classifyAddress', () => {
     '2002:7f00:1::1',
     '2001::1',
     '::127.0.0.1',
+    '::7f00:1',
+    '::a00:1',
+    '::a9fe:a9fe',
+    '::1.2.3.4',
+    '::8.8.8.8',
+    '168.63.129.16',
+    '::ffff:168.63.129.16',
     'not-an-ip',
     '',
     '1.2.3',
@@ -129,6 +136,38 @@ describe('assertUrlAllowed', () => {
     expect(() => assertUrlAllowed(new URL('http://localhost/'), opts)).not.toThrow();
     expect(() => assertUrlAllowed(new URL('file:///etc/passwd'), opts)).toThrow(SsrfBlockedError);
     expect(() => assertUrlAllowed(new URL('http://u:p@127.0.0.1/'), opts)).toThrow(SsrfBlockedError);
+  });
+
+  describe('allowPrivate keeps metadata and link-local blocked', () => {
+    const priv = { allowedHosts: [] as string[], allowPrivate: true };
+    it.each([
+      'http://169.254.169.254/',
+      'http://169.254.1.1/',
+      'http://[fe80::1]/',
+      'http://[::ffff:169.254.169.254]/',
+      'http://168.63.129.16/',
+      'http://[::a9fe:a9fe]/',
+    ])('throws for %p', (u) => {
+      expect(() => assertUrlAllowed(new URL(u), priv)).toThrow(SsrfBlockedError);
+    });
+    it.each(['http://10.0.0.5/', 'http://127.0.0.1/', 'http://[::1]/', 'http://[fc00::1]/'])('allows %p', (u) => {
+      expect(() => assertUrlAllowed(new URL(u), priv)).not.toThrow();
+    });
+    it('an explicit allowlist entry still wins', () => {
+      const o = { allowedHosts: ['169.254.169.254'], allowPrivate: true };
+      expect(() => assertUrlAllowed(new URL('http://169.254.169.254/'), o)).not.toThrow();
+    });
+    it('applies to resolved addresses too', async () => {
+      const l = guardedLookup(priv, stub([{ address: '169.254.169.254', family: 4 }]));
+      expect((await run(l, 'meta.example.com')).err).toBeInstanceOf(SsrfBlockedError);
+      const ok = guardedLookup(priv, stub([{ address: '10.0.0.5', family: 4 }]));
+      expect((await run(ok, 'svc.internal')).err).toBeNull();
+      const allowed = guardedLookup(
+        { allowedHosts: ['meta.example.com'], allowPrivate: true },
+        stub([{ address: '169.254.169.254', family: 4 }]),
+      );
+      expect((await run(allowed, 'meta.example.com')).err).toBeNull();
+    });
   });
 
   it('SsrfBlockedError is a non-retryable error with reason ssrf_blocked', () => {

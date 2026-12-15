@@ -14,8 +14,8 @@ import { NonRetryableError } from '../jobs/handlers';
  * so the IP that was validated is the IP that is dialled and a rebind between
  * check and connect cannot happen. Only `unicast` ranges are public, which also
  * covers IPv4-mapped IPv6 via ipaddr.process(). Hosts in allowedHosts (exact,
- * case-insensitive, trailing dot ignored) and allowPrivate lift the address
- * checks, never the scheme or userinfo checks. Redirects are re-checked by callers.
+ * case-insensitive, trailing dot ignored) lift the address checks; allowPrivate lifts
+ * them except link-local/metadata. Neither lifts the scheme or userinfo checks. Redirects are re-checked by callers.
  */
 
 export interface GuardOptions {
@@ -30,22 +30,56 @@ export class SsrfBlockedError extends NonRetryableError {
   }
 }
 
-const EXPLICIT_BLOCKS = ['169.254.169.254/32', '0.0.0.0/8'].map((c) => ipaddr.parseCIDR(c));
+const cidr = (c: string) => ipaddr.parseCIDR(c);
+// Cloud metadata endpoints: 169.254.169.254 (AWS/GCP/Azure IMDS) and the Azure wireserver.
+const METADATA_V4 = [cidr('169.254.169.254/32'), cidr('168.63.129.16/32')];
+const ZERO_NET_V4 = cidr('0.0.0.0/8');
+const IPV4_COMPATIBLE_V6 = cidr('::/96'); // deprecated `::a.b.c.d`, incl. hex forms like ::7f00:1
 
-export function classifyAddress(ip: string): 'public' | 'blocked' {
-  let addr: ipaddr.IPv4 | ipaddr.IPv6;
+// ipaddr.js (2.5) parses the dotted form `::1.2.3.4` as IPv4-mapped, so ::/96 must be spotted textually.
+const DOTTED_COMPAT = /^::\d{1,3}(\.\d{1,3}){3}$/;
+
+function parseStrict(ip: string): ipaddr.IPv4 | ipaddr.IPv6 | null {
   try {
     // Strict forms only: ipaddr would also accept legacy `127.1` / `0x7f.1` spellings.
-    if (!ip.includes(':') && !ipaddr.IPv4.isValidFourPartDecimal(ip)) return 'blocked';
-    addr = ipaddr.process(ip);
+    if (!ip.includes(':') && !ipaddr.IPv4.isValidFourPartDecimal(ip)) return null;
+    return ipaddr.process(ip);
   } catch {
-    return 'blocked'; // unparseable: fail closed
+    return null;
   }
+}
+
+const inV4 = (a: ipaddr.IPv4, nets: [ipaddr.IPv4 | ipaddr.IPv6, number][]) =>
+  nets.some((n) => a.match(n as [ipaddr.IPv4, number]));
+
+export function classifyAddress(ip: string): 'public' | 'blocked' {
+  if (DOTTED_COMPAT.test(ip)) return 'blocked';
+  const addr = parseStrict(ip);
+  if (!addr) return 'blocked'; // unparseable: fail closed
   if (addr.range() !== 'unicast') return 'blocked';
-  if (addr.kind() === 'ipv4' && EXPLICIT_BLOCKS.some((c) => (addr as ipaddr.IPv4).match(c as [ipaddr.IPv4, number]))) {
+  if (addr.kind() === 'ipv4' && inV4(addr as ipaddr.IPv4, [...METADATA_V4, ZERO_NET_V4])) return 'blocked';
+  // ::/96 is never a real destination; ipaddr calls most of it `unicast`.
+  if (addr.kind() === 'ipv6' && (addr as ipaddr.IPv6).match(IPV4_COMPATIBLE_V6 as [ipaddr.IPv6, number])) {
     return 'blocked';
   }
   return 'public';
+}
+
+/**
+ * Addresses that stay blocked even under RELAY_ALLOW_PRIVATE_TARGETS: link-local
+ * (169.254.0.0/16, fe80::/10; where cloud metadata lives), the Azure wireserver
+ * and IPv4-compatible IPv6. Only an explicit RELAY_ALLOWED_HOSTS entry unblocks them.
+ */
+function isMetadataLike(ip: string): boolean {
+  if (DOTTED_COMPAT.test(ip)) return true;
+  const addr = parseStrict(ip);
+  if (!addr) return true;
+  if (addr.kind() === 'ipv4') return addr.range() === 'linkLocal' || inV4(addr as ipaddr.IPv4, METADATA_V4);
+  if (addr.range() === 'linkLocal') return true;
+  const v6 = addr as ipaddr.IPv6;
+  return (
+    v6.match(IPV4_COMPATIBLE_V6 as [ipaddr.IPv6, number]) && v6.range() !== 'loopback' && v6.range() !== 'unspecified'
+  );
 }
 
 /** Lowercase, drop IPv6 brackets and any trailing dots (`localhost.` is `localhost`). */
@@ -56,8 +90,12 @@ function normalizeHost(host: string): string {
     .replace(/\.+$/, '');
 }
 
-function isAllowed(host: string, opts: GuardOptions): boolean {
-  return opts.allowPrivate || opts.allowedHosts.some((h) => normalizeHost(h) === host);
+function isExplicitlyAllowed(host: string, opts: GuardOptions): boolean {
+  return opts.allowedHosts.some((h) => normalizeHost(h) === host);
+}
+
+function addressBlocked(ip: string, opts: GuardOptions): boolean {
+  return opts.allowPrivate ? isMetadataLike(ip) : classifyAddress(ip) === 'blocked';
 }
 
 export function assertUrlAllowed(url: URL, opts: GuardOptions): void {
@@ -69,11 +107,11 @@ export function assertUrlAllowed(url: URL, opts: GuardOptions): void {
   }
   const host = normalizeHost(url.hostname);
   if (!host) throw new SsrfBlockedError('URL has no host');
-  if (isAllowed(host, opts)) return;
-  if (host === 'localhost' || host.endsWith('.localhost')) {
+  if (isExplicitlyAllowed(host, opts)) return;
+  if (!opts.allowPrivate && (host === 'localhost' || host.endsWith('.localhost'))) {
     throw new SsrfBlockedError(`Target host ${host} is not allowed`);
   }
-  if (ipaddr.isValid(host) && classifyAddress(host) === 'blocked') {
+  if (ipaddr.isValid(host) && addressBlocked(host, opts)) {
     throw new SsrfBlockedError(`Target address ${host} is not allowed`);
   }
 }
@@ -97,8 +135,8 @@ export function guardedLookup(opts: GuardOptions, resolve: Resolver = dns.lookup
       if (!addresses || addresses.length === 0) {
         return callback(new SsrfBlockedError(`Host ${host} did not resolve to any address`));
       }
-      if (!isAllowed(host, opts)) {
-        const bad = addresses.find((a) => classifyAddress(a.address) === 'blocked');
+      if (!isExplicitlyAllowed(host, opts)) {
+        const bad = addresses.find((a) => addressBlocked(a.address, opts));
         if (bad) return callback(new SsrfBlockedError(`Host ${host} resolves to a blocked address`));
       }
       const pinned = addresses[0];
@@ -108,6 +146,14 @@ export function guardedLookup(opts: GuardOptions, resolve: Resolver = dns.lookup
   };
 }
 
+let warnedPrivate = false;
+
 export function createGuardedDispatcher(opts: GuardOptions): Agent {
+  if (opts.allowPrivate && !warnedPrivate) {
+    warnedPrivate = true;
+    console.warn(
+      '[ssrf] RELAY_ALLOW_PRIVATE_TARGETS is on: private addresses are reachable (link-local stays blocked)',
+    );
+  }
   return new Agent({ connect: { lookup: guardedLookup(opts) as never } });
 }

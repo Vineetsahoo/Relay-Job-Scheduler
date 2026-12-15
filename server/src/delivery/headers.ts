@@ -17,6 +17,7 @@ import { z } from 'zod';
 const MAX_HEADERS = 50;
 const MAX_VALUE_BYTES = 8 * 1024;
 const MAX_NAME_LENGTH = 256;
+// eslint-disable-next-line no-control-regex
 const CONTROL_CHARS = /[\x00-\x08\x0a-\x1f\x7f]/; // everything but HTAB
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const FORBIDDEN_NAMES = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'upgrade', 'te']);

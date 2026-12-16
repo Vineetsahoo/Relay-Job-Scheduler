@@ -79,15 +79,15 @@ export const handlers: Record<string, JobHandler> = {
     return { result: { logged: true } };
   },
 
-  // Performs a real outbound HTTP request — demonstrates a realistic job type.
+  // Legacy demo job: GET by default, any non-2xx (4xx included) is retried. It now goes through
+  // the SSRF guard (initial URL, every redirect, pinned DNS) and honours the abort signal.
   http_request: async (ctx) => {
     const url = ctx.payload.url;
     if (!url) throw new Error('payload.url is required for http_request jobs');
+    // Loaded lazily: delivery/ssrf imports NonRetryableError from this module.
+    const { legacyHttpRequest } = await import('../delivery/http');
     await ctx.log(`Requesting ${url}`);
-    const res = await fetch(url, { method: ctx.payload.method ?? 'GET', signal: ctx.signal });
-    await ctx.log(`Response status: ${res.status}`);
-    if (!res.ok) throw new Error(`HTTP request failed with status ${res.status}`);
-    return { result: { status: res.status }, httpStatus: res.status };
+    return legacyHttpRequest(ctx);
   },
 
   // Fails a configurable fraction of the time — used to demonstrate
@@ -106,7 +106,19 @@ export function getHandler(type: string): JobHandler | undefined {
   return handlers[type];
 }
 
-/** Adds or replaces a handler (used by `http` in Phase 4 and by tests). */
+/** Adds or replaces a handler (used by tests; `http` is registered below). */
 export function registerHandler(type: string, h: JobHandler): void {
   handlers[type] = h;
 }
+
+// The `http` job type, wired to the real signing secrets and the config-derived SSRF guard.
+// delivery/http is imported on first use to avoid a load-time cycle with delivery/ssrf.
+registerHandler('http', async (ctx) => {
+  const { deliverHttp, getProjectSigningSecrets } = await import('../delivery/http');
+  const { config } = await import('../config');
+  const { getDb } = await import('../db/client');
+  return deliverHttp(ctx, {
+    getSigningSecrets: (projectId) => getProjectSigningSecrets(getDb(), projectId),
+    guard: { allowedHosts: config.allowedHosts, allowPrivate: config.allowPrivateTargets },
+  });
+});

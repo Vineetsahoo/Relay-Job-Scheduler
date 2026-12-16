@@ -6,7 +6,8 @@ import { RelayWorker } from '../../src/core/runner';
 import { reserveSlot } from '../../src/core/slots';
 import { claimJob } from '../../src/core/claim';
 import { registerHandler, sleep } from '../../src/jobs/handlers';
-import { deliverHttp, httpPayloadSchema } from '../../src/delivery/http';
+import { leakedTimers } from '../helpers/timers';
+import { deliverHttp, httpPayloadSchema, setLegacyGuardForTests } from '../../src/delivery/http';
 import { verifySignature } from '../../src/delivery/signing';
 import { encryptString } from '../../src/security/crypto';
 import { SCHEMA_VERSION } from '../../src/db/migrations';
@@ -28,6 +29,7 @@ describe('http job type through the runner', () => {
     registerHandler('http', (ctx) => deliverHttp(ctx, { getSigningSecrets: async () => secrets, guard }));
   }, 120000);
   afterAll(async () => {
+    setLegacyGuardForTests(null);
     await stopTestDb();
   });
   beforeEach(async () => {
@@ -35,6 +37,7 @@ describe('http job type through the runner', () => {
     await db.collection('meta').insertOne({ key: 'schema_version', value: SCHEMA_VERSION });
     guard = { allowedHosts: [], allowPrivate: true };
     secrets = [SECRET];
+    setLegacyGuardForTests(guard);
   });
   afterEach(async () => {
     await rx?.close();
@@ -161,15 +164,14 @@ describe('http job type through the runner', () => {
 
   it('slow receiver that never sends headers aborts at timeout (Review Focus 2)', async () => {
     rx = await startReceiver({ '/hang': () => undefined });
-    const timers = () => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
-    const before = timers();
-    const { job, elapsed } = await run('http', { url: `${rx.url}/hang` }, { timeout_ms: 500 });
+    const { value, leaked } = await leakedTimers(() => run('http', { url: `${rx!.url}/hang` }, { timeout_ms: 500 }));
+    const { job, elapsed } = value;
     expect(job.status).toBe('retrying');
     expect(elapsed).toBeLessThan(3000); // brief: 1.5 s; slack for CI
     const end = Date.now() + 2000;
     while (rx.openSockets() > 0 && Date.now() < end) await sleep(20);
     expect(rx.openSockets()).toBe(0);
-    expect(timers()).toBeLessThanOrEqual(before);
+    expect(leaked).toBe(0);
   });
 
   it('endless response body does not OOM (R4)', async () => {
@@ -206,7 +208,15 @@ describe('http job type through the runner', () => {
   it('legacy http_request keeps GET + retries 4xx', async () => {
     rx = await startReceiver({ '/nf': (_q, res) => { res.statusCode = 404; res.end(); } });
     const { job } = await run('http_request', { url: `${rx.url}/nf` });
+    expect(rx.requests).toHaveLength(1);
     expect(rx.requests[0].method).toBe('GET');
     expect(job.status).toBe('retrying');
+  });
+
+  it('legacy http_request to a private address with the default guard is dead-lettered as ssrf_blocked', async () => {
+    setLegacyGuardForTests(null); // config-derived guard: private targets off under test
+    const { job, dlq } = await run('http_request', { url: 'http://10.0.0.5/' });
+    expect(job.status).toBe('dead_letter');
+    expect(dlq?.reason).toBe('ssrf_blocked');
   });
 });

@@ -3,6 +3,7 @@ import { verifySignature } from '../../src/delivery/signing';
 import { encryptString } from '../../src/security/crypto';
 import { JobContext, NonRetryableError, RetryableError, registerHandler, getHandler } from '../../src/jobs/handlers';
 import { startReceiver, Receiver } from '../helpers/receiver';
+import { leakedTimers } from '../helpers/timers';
 
 const SECRET = 'whsec_test_secret';
 const guardLocal = { allowedHosts: [], allowPrivate: true };
@@ -20,7 +21,6 @@ const ctxOf = (payload: Record<string, any>, signal = new AbortController().sign
   signal,
   log: async () => undefined,
 });
-const timers = () => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
 
 describe('deliverHttp', () => {
   let rx: Receiver;
@@ -184,17 +184,18 @@ describe('deliverHttp', () => {
   it('receiver that never sends headers: abort is rethrown, socket closed, no timers (Review Focus 2)', async () => {
     rx = await startReceiver({ '/hang': () => undefined });
     const ac = new AbortController();
-    const before = timers();
-    const p = deliverHttp(ctxOf({ url: `${rx.url}/hang` }, ac.signal), deps()).catch((e) => e);
-    await new Promise((r) => setTimeout(r, 150));
-    ac.abort('timeout');
-    const err: any = await p;
+    const { value: err, leaked } = await leakedTimers(async () => {
+      const p = deliverHttp(ctxOf({ url: `${rx!.url}/hang` }, ac.signal), deps()).catch((e) => e);
+      await new Promise((r) => setTimeout(r, 150));
+      ac.abort('timeout');
+      return p;
+    });
     expect(err.name === 'AbortError' || ac.signal.aborted).toBe(true);
     expect(err).not.toBeInstanceOf(RetryableError);
     const end = Date.now() + 2000;
     while (rx.openSockets() > 0 && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
     expect(rx.openSockets()).toBe(0);
-    expect(timers()).toBeLessThanOrEqual(before);
+    expect(leaked).toBe(0);
   });
 
   it('endless response body: completes with 4096 bytes, bounded heap, connection closed (R4)', async () => {

@@ -205,8 +205,13 @@ export async function getProjectSigningSecrets(db: Db, projectId: string, now: D
 
 /** The legacy `http_request` demo handler: guarded and abortable, but GET + any non-2xx retries. */
 export async function legacyHttpRequest(ctx: JobContext): Promise<HandlerResult> {
-  const guard: GuardOptions = { allowedHosts: config.allowedHosts, allowPrivate: config.allowPrivateTargets };
-  return legacyWithGuard(ctx, guard);
+  return legacyWithGuard(ctx, guardOverride ?? { allowedHosts: config.allowedHosts, allowPrivate: config.allowPrivateTargets });
+}
+
+let guardOverride: GuardOptions | null = null;
+/** Test seam only: lets runner-level tests reach a local receiver; null restores the config-derived guard. */
+export function setLegacyGuardForTests(g: GuardOptions | null): void {
+  guardOverride = g;
 }
 
 export async function legacyWithGuard(ctx: JobContext, guard: GuardOptions): Promise<HandlerResult> {

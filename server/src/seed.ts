@@ -14,6 +14,7 @@ import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
 import { connectDb, getDb } from './db/client';
 import { loadConfigOrExit } from './config';
+import { generateApiKey, newEncryptedSigningSecret } from './security/apiKeys';
 
 loadConfigOrExit();
 
@@ -209,16 +210,19 @@ async function seed() {
     }
 
     const projectId = existing?.id ?? uuidv4();
-    const apiKey = 'demo_' + uuidv4().replace(/-/g,'').slice(0,32);
+    const apiKey = generateApiKey();
 
     if (!existing) {
       await db.collection('projects').insertOne({
         id: projectId,
         organization_id: orgId,
         name: projDef.name,
-        api_key: apiKey,
+        api_key_hash: apiKey.hash,
+        api_key_prefix: apiKey.prefix,
+        signing_secret: newEncryptedSigningSecret().encrypted,
         created_at: daysAgo(45),
       });
+      console.log(`\n  API key for "${projDef.name}" (shown once): ${apiKey.key}`);
     }
     console.log(`\n▶ Seeding project: ${projDef.name}`);
 
@@ -317,6 +321,7 @@ async function seed() {
           queue_id: queueIdMap[s.queue],
           name: s.name,
           cron_expression: s.cron,
+          timezone: 'UTC',
           job_type: s.type,
           payload: payload(s.type),
           is_active: s.active,

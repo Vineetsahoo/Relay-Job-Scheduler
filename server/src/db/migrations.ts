@@ -1,5 +1,8 @@
+import { v4 as uuidv4 } from 'uuid';
 import { Db } from 'mongodb';
 import { dropIndexIfExists, ensureIndexes } from './indexes';
+import { encryptString } from '../security/crypto';
+import { generateSigningSecret } from '../security/apiKeys';
 
 export const SCHEMA_VERSION = 2;
 
@@ -8,6 +11,12 @@ export interface MigrationReport {
   jobsBackfilled: number;
   claimedRequeued: number;
   runningLeasesExpired: number;
+  signingSecretsGenerated: number;
+}
+
+export interface MigrationOptions {
+  /** 32-byte RELAY_ENCRYPTION_KEY. Without it the signing secret backfill is skipped (re-run with it). */
+  encryptionKey?: Buffer;
 }
 
 const DEFAULT_TIMEOUT_MS = 300_000;
@@ -130,6 +139,31 @@ async function backfillQueues(db: Db): Promise<void> {
   for (const q of missing) {
     await queues.updateOne({ id: q.id, running_count: null }, { $set: { running_count: byQueue.get(q.id) ?? 0 } });
   }
+  // Slot invariant (slots.ts): every unit of running_count is backed by one reservation.
+  // v1 running jobs have none, so the reaper's release (delete-then-decrement) would
+  // never decrement and the counter would leak. Idempotent: keyed by job and queue.
+  const running = await db
+    .collection('jobs')
+    // Only v1-origin jobs (no lease yet). A live v2 job is 'running' too, possibly before its
+    // reservation is attached; it must not get a second one. Must run before the lease-expiry
+    // step in runMigrations, which gives v1 jobs a lease.
+    .find({ status: 'running', lease_expires_at: null }, { projection: { id: 1, queue_id: 1, claimed_by: 1 } })
+    .toArray();
+  for (const j of running) {
+    await db.collection('queue_slot_reservations').updateOne(
+      { job_id: j.id, queue_id: j.queue_id },
+      [
+        {
+          $set: {
+            id: { $ifNull: ['$id', { $literal: uuidv4() }] },
+            worker_id: { $ifNull: ['$worker_id', { $literal: j.claimed_by ?? 'v1-migrated' }] },
+            reserved_at: { $ifNull: ['$reserved_at', '$$NOW'] },
+          },
+        },
+      ],
+      { upsert: true }
+    );
+  }
   await queues.updateMany({ rate_limit: { $exists: false } }, { $set: { rate_limit: null } });
   await queues.updateMany(
     { default_timeout_seconds: { $exists: false } },
@@ -145,21 +179,42 @@ async function resetProjectKeys(db: Db): Promise<void> {
 }
 
 /**
+ * v1 projects have no signing secret, so `http` jobs would dead-letter with no_signing_secret.
+ * Generates and stores an encrypted one for each. The filter on `signing_secret: null` makes
+ * it idempotent and safe against a concurrent rotation. Returns how many were written.
+ */
+async function backfillSigningSecrets(db: Db, key: Buffer): Promise<number> {
+  const projects = db.collection('projects');
+  const missing = await projects.find({ signing_secret: null }, { projection: { id: 1 } }).toArray();
+  let written = 0;
+  for (const p of missing) {
+    const res = await projects.updateOne(
+      { id: p.id, signing_secret: null },
+      { $set: { signing_secret: encryptString(generateSigningSecret(), key) } }
+    );
+    written += res.modifiedCount;
+  }
+  return written;
+}
+
+/**
  * Upgrades a v1 database to schema v2. Idempotent. All v1 workers must be
  * stopped first (R2). No multi-document transactions are used: every step is
  * safe to repeat.
  */
-export async function runMigrations(db: Db): Promise<MigrationReport> {
+export async function runMigrations(db: Db, opts: MigrationOptions = {}): Promise<MigrationReport> {
   const report: MigrationReport = {
     duplicatesCleared: 0,
     jobsBackfilled: 0,
     claimedRequeued: 0,
     runningLeasesExpired: 0,
+    signingSecretsGenerated: 0,
   };
 
   // Must precede the unique idempotency index build.
   report.duplicatesCleared = await clearDuplicateIdempotencyKeys(db);
   await resetProjectKeys(db);
+  if (opts.encryptionKey) report.signingSecretsGenerated = await backfillSigningSecrets(db, opts.encryptionKey);
   // v1 claim index (superseded by the priority-first one in ensureIndexes).
   await dropIndexIfExists(db, 'jobs', 'queue_id_1_status_1_run_at_1_priority_-1');
   await ensureIndexes(db);

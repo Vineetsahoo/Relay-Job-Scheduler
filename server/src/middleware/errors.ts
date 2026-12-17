@@ -28,6 +28,10 @@ export function errorHandler(err: any, req: Request, res: Response, next: NextFu
     return res.status(err.status).json({ error: err.message });
   }
 
+  // body-parser errors carry their own status: oversized body (413) and malformed JSON (400).
+  if (err?.type === 'entity.too.large') return res.status(413).json({ error: 'Request body too large' });
+  if (err?.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON body' });
+
   console.error('Unhandled error:', err);
   return res.status(500).json({ error: 'Internal server error' });
 }

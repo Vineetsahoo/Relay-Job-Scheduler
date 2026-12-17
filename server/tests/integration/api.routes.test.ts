@@ -1,0 +1,227 @@
+import request from 'supertest';
+import { Db } from 'mongodb';
+import { startTestDb, resetDb, stopTestDb, testDbConnection } from '../helpers/db';
+import { makeOrgProjectQueue, makeJob } from '../helpers/factories';
+import { addMember, bearer } from '../helpers/api';
+import { createApp } from '../../src/app';
+import { connectDb, closeDb } from '../../src/db/client';
+import { SCHEMA_VERSION } from '../../src/db/migrations';
+import { ensureIndexes } from '../../src/db/indexes';
+import { RelayWorker } from '../../src/core/runner';
+
+async function waitFor(cond: () => Promise<boolean> | boolean, ms = 8000): Promise<void> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (await cond()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error('waitFor timed out');
+}
+
+describe('api routes', () => {
+  let db: Db;
+  const app = createApp({ dashboardOrigin: 'http://localhost:5173', trustProxy: false, allowRegistration: 'true' });
+  const workers: RelayWorker[] = [];
+
+  beforeAll(async () => {
+    db = await startTestDb();
+    await ensureIndexes(db); // the unique idempotency and email indexes are what the routes rely on
+    const { uri, name } = testDbConnection();
+    await connectDb(uri, name);
+  }, 120000);
+  afterAll(async () => {
+    await closeDb();
+    await stopTestDb();
+  });
+  beforeEach(async () => {
+    await resetDb(db);
+    await db.collection('meta').insertOne({ key: 'schema_version', value: SCHEMA_VERSION });
+  });
+  afterEach(async () => {
+    for (const w of workers.splice(0)) await w.stop();
+  });
+
+  async function setup() {
+    const made = await makeOrgProjectQueue(db);
+    const { token } = await addMember(db, made.org.id, 'owner');
+    return { ...made, token, auth: bearer(token) };
+  }
+
+  describe('cancel (Task 1.7)', () => {
+    it('cancels a queued job with 200 and refuses a finished one with 409', async () => {
+      const { queue, auth } = await setup();
+      const queued = await makeJob(db, queue.id, { status: 'queued', run_at: new Date(Date.now() + 3_600_000) });
+      const ok = await request(app).post(`/api/jobs/${queued.id}/cancel`).set(auth);
+      expect(ok.status).toBe(200);
+      expect(ok.body.status).toBe('cancelled');
+
+      const done = await makeJob(db, queue.id, { status: 'completed' });
+      const refused = await request(app).post(`/api/jobs/${done.id}/cancel`).set(auth);
+      expect(refused.status).toBe(409);
+      expect((await db.collection('jobs').findOne({ id: done.id }))!.status).toBe('completed');
+    });
+  });
+
+  describe('recurring validation (Task 3.1, Review Focus 4)', () => {
+    const body = (queue_id: string, over: Record<string, unknown> = {}) => ({
+      queue_id,
+      name: 'nightly',
+      cron_expression: '0 3 * * *',
+      job_type: 'log_message',
+      ...over,
+    });
+
+    it('rejects an invalid expression, an unknown timezone and a never-firing expression with 400', async () => {
+      const { queue, auth } = await setup();
+      for (const over of [
+        { cron_expression: 'not a cron' },
+        { timezone: 'Mars/Olympus_Mons' },
+        { cron_expression: '0 0 30 2 *' },
+      ]) {
+        const res = await request(app).post('/api/jobs/recurring').set(auth).send(body(queue.id, over));
+        expect(res.status).toBe(400);
+      }
+      expect(await db.collection('scheduled_jobs').countDocuments()).toBe(0);
+    });
+
+    it('accepts a valid expression with a timezone', async () => {
+      const { queue, auth } = await setup();
+      const res = await request(app).post('/api/jobs/recurring').set(auth).send(body(queue.id, { timezone: 'America/New_York' }));
+      expect(res.status).toBe(201);
+      expect(res.body.timezone).toBe('America/New_York');
+    });
+  });
+
+  describe('pause (Task 2.3)', () => {
+    it('pausing and resuming leaves running_count alone', async () => {
+      const { queue, auth } = await setup();
+      await db.collection('queues').updateOne({ id: queue.id }, { $set: { running_count: 2 } });
+      const paused = await request(app).patch(`/api/queues/${queue.id}`).set(auth).send({ is_paused: true });
+      expect(paused.status).toBe(200);
+      expect(paused.body.is_paused).toBe(true);
+      expect((await db.collection('queues').findOne({ id: queue.id }))!.running_count).toBe(2);
+      await request(app).patch(`/api/queues/${queue.id}`).set(auth).send({ is_paused: false });
+      expect((await db.collection('queues').findOne({ id: queue.id }))!.running_count).toBe(2);
+    });
+
+    it('pausing while jobs run lets them finish, returns running_count to 0 and blocks new claims until resumed (Review Focus 5)', async () => {
+      const { queue, auth } = await setup();
+      const w = new RelayWorker(db, {
+        name: 'pause-test',
+        concurrency: 5,
+        pollIntervalMs: 30,
+        heartbeatIntervalMs: 200,
+        reaperIntervalMs: 200,
+        renewIntervalMs: 100,
+        shutdownDeadlineMs: 1000,
+      });
+      workers.push(w);
+      await w.start();
+
+      const create = async (ms: number) => {
+        const res = await request(app).post('/api/jobs').set(auth).send({ queue_id: queue.id, type: 'sleep', payload: { ms } });
+        expect(res.status).toBe(201);
+        return res.body.id as string;
+      };
+      const status = async (id: string) => (await db.collection('jobs').findOne({ id }))!.status;
+      const running = async () => (await db.collection('queues').findOne({ id: queue.id }))!.running_count ?? 0;
+
+      const a = await create(600);
+      const b = await create(600);
+      await waitFor(async () => (await status(a)) === 'running' && (await status(b)) === 'running');
+
+      await request(app).patch(`/api/queues/${queue.id}`).set(auth).send({ is_paused: true });
+      const late = await create(50);
+
+      // The running jobs finish normally and release their slots...
+      await waitFor(async () => (await status(a)) === 'completed' && (await status(b)) === 'completed');
+      await waitFor(async () => (await running()) === 0);
+      // ...and the job created during the pause is not claimed, however long we give the poller.
+      await new Promise((r) => setTimeout(r, 400));
+      const lateDoc = (await db.collection('jobs').findOne({ id: late }))!;
+      expect(lateDoc.status).toBe('queued');
+      expect(lateDoc.attempt_count).toBe(0);
+      expect(await running()).toBe(0);
+
+      await request(app).patch(`/api/queues/${queue.id}`).set(auth).send({ is_paused: false });
+      await waitFor(async () => (await status(late)) === 'completed');
+      await waitFor(async () => (await running()) === 0);
+    });
+  });
+
+  describe('body limit (S10)', () => {
+    it('JSON over 1 MB is 413', async () => {
+      const { queue, auth } = await setup();
+      const res = await request(app)
+        .post('/api/jobs')
+        .set(auth)
+        .send({ queue_id: queue.id, type: 'log_message', payload: { message: 'x'.repeat(1_100_000) } });
+      expect(res.status).toBe(413);
+      expect(await db.collection('jobs').countDocuments()).toBe(0);
+    });
+
+    it('JSON just under the limit is accepted', async () => {
+      const { queue, auth } = await setup();
+      const res = await request(app)
+        .post('/api/jobs')
+        .set(auth)
+        .send({ queue_id: queue.id, type: 'log_message', payload: { message: 'x'.repeat(900_000) } });
+      expect(res.status).toBe(201);
+    });
+  });
+
+  describe('idempotent creation (B6, R8)', () => {
+    it('single create is 201, and a repeat of the same key is 200 with the same job', async () => {
+      const { queue, auth } = await setup();
+      const send = () =>
+        request(app).post('/api/jobs').set(auth).send({ queue_id: queue.id, type: 'log_message', idempotency_key: 'once' });
+      const first = await send();
+      expect(first.status).toBe(201);
+      expect(first.body.deduplicated).toBeUndefined();
+      const again = await send();
+      expect(again.status).toBe(200);
+      expect(again.body.id).toBe(first.body.id);
+      expect(again.body.deduplicated).toBe(true);
+      expect(await db.collection('jobs').countDocuments()).toBe(1);
+    });
+
+    it('batch marks duplicates, including a repeat inside the same batch, and is 201 when something was created', async () => {
+      const { queue, auth } = await setup();
+      const pre = await request(app).post('/api/jobs').set(auth).send({ queue_id: queue.id, type: 'log_message', idempotency_key: 'k1' });
+      const res = await request(app)
+        .post('/api/jobs/batch')
+        .set(auth)
+        .send({
+          queue_id: queue.id,
+          jobs: [
+            { type: 'log_message', idempotency_key: 'k1' },
+            { type: 'log_message', idempotency_key: 'k2' },
+            { type: 'log_message', idempotency_key: 'k2' },
+            { type: 'log_message' },
+          ],
+        });
+      expect(res.status).toBe(201);
+      expect(res.body.count).toBe(4);
+      expect(res.body.jobs.map((j: any) => j.deduplicated)).toEqual([true, false, true, false]);
+      expect(res.body.jobs[0].id).toBe(pre.body.id);
+      expect(res.body.jobs[2].id).toBe(res.body.jobs[1].id);
+      expect(await db.collection('jobs').countDocuments()).toBe(3);
+    });
+
+    it('a batch whose jobs are all duplicates is 200', async () => {
+      const { queue, auth } = await setup();
+      const payload = {
+        queue_id: queue.id,
+        jobs: [
+          { type: 'log_message', idempotency_key: 'a' },
+          { type: 'log_message', idempotency_key: 'b' },
+        ],
+      };
+      expect((await request(app).post('/api/jobs/batch').set(auth).send(payload)).status).toBe(201);
+      const again = await request(app).post('/api/jobs/batch').set(auth).send(payload);
+      expect(again.status).toBe(200);
+      expect(again.body.jobs.every((j: any) => j.deduplicated === true)).toBe(true);
+      expect(await db.collection('jobs').countDocuments()).toBe(2);
+    });
+  });
+});

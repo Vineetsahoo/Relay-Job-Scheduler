@@ -2,7 +2,8 @@ import { Db } from 'mongodb';
 import { startTestDb, resetDb, stopTestDb } from '../helpers/db';
 import { makeOrgProjectQueue, makeJob } from '../helpers/factories';
 import { reserveSlot, returnSlot } from '../../src/core/slots';
-import { claimJob } from '../../src/core/claim';
+import { claimJob, insertExecution } from '../../src/core/claim';
+import { cancelJob } from '../../src/core/cancel';
 
 describe('claimJob', () => {
   let db: Db;
@@ -156,5 +157,57 @@ describe('claimJob', () => {
     await returnSlot(db, queue.id, reservation!);
     expect((await db.collection('queues').findOne({ id: queue.id }))?.running_count).toBe(0);
     expect(await db.collection('queue_slot_reservations').countDocuments()).toBe(0);
+  });
+
+  describe('cancel racing a claim', () => {
+    async function assertClean(queueId: string, jobId: string) {
+      expect((await db.collection('queues').findOne({ id: queueId }))!.running_count).toBe(0);
+      expect(await db.collection('job_executions').countDocuments({ job_id: jobId, status: 'running' })).toBe(0);
+      expect(await db.collection('queue_slot_reservations').countDocuments({ queue_id: queueId })).toBe(0);
+      expect((await db.collection('jobs').findOne({ id: jobId }))!.status).toBe('cancelled');
+    }
+
+    it('cancel before the execution insert: claim returns null and cleans up', async () => {
+      const queue = await newQueue();
+      const job = await makeJob(db, queue.id, { run_at: past() });
+      const reservation = (await reserveSlot(db, queue.id, 'w1'))!;
+      const res = await claimJob(db, queue.id, 'w1', reservation, {
+        insertExecution: async (d, row) => {
+          expect(await cancelJob(d, job.id)).toBe('cancelled');
+          await insertExecution(d, row);
+        },
+      });
+      expect(res).toBeNull();
+      await returnSlot(db, queue.id, reservation); // caller contract, harmless
+      await assertClean(queue.id, job.id);
+      const exec = await db.collection('job_executions').findOne({ job_id: job.id });
+      expect(exec).toMatchObject({ status: 'failed', error: 'cancelled' });
+    });
+
+    it('cancel between the running write and the reservation attach', async () => {
+      const queue = await newQueue();
+      const job = await makeJob(db, queue.id, { run_at: past() });
+      const reservation = (await reserveSlot(db, queue.id, 'w1'))!;
+      const res = await claimJob(db, queue.id, 'w1', reservation, {
+        beforeAttach: async () => {
+          expect(await cancelJob(db, job.id)).toBe('cancelled');
+        },
+      });
+      expect(res).toBeNull();
+      await assertClean(queue.id, job.id);
+    });
+
+    it('cancel between the execution insert and the re-check', async () => {
+      const queue = await newQueue();
+      const job = await makeJob(db, queue.id, { run_at: past() });
+      const reservation = (await reserveSlot(db, queue.id, 'w1'))!;
+      const res = await claimJob(db, queue.id, 'w1', reservation, {
+        beforeRecheck: async () => {
+          await cancelJob(db, job.id);
+        },
+      });
+      expect(res).toBeNull();
+      await assertClean(queue.id, job.id);
+    });
   });
 });

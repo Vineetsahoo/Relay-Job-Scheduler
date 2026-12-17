@@ -3,6 +3,9 @@ import { z } from 'zod';
 import { v4 as uuidv4 } from 'uuid';
 import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
+import { ADMIN_ROLES, OrgRole, assertOrgRole } from '../security/roles';
+import { generateApiKey, newEncryptedSigningSecret, SIGNING_SECRET_OVERLAP_MS } from '../security/apiKeys';
+import { toPublicOrganization, toPublicProject } from '../security/publicShapes';
 
 const router = Router();
 
@@ -29,6 +32,14 @@ async function assertProjectAccess(userId: string, projectId: string) {
   if (!member) throw new ApiError(403, 'No access to this project');
 }
 
+/** Throws 403 unless req.user holds one of `roles` in the org that owns the project (a missing project is also 403). */
+async function assertProjectRole(userId: string, projectId: string, roles: OrgRole[]) {
+  const db = getDb();
+  const project = await db.collection('projects').findOne({ id: projectId }, { projection: { organization_id: 1 } });
+  if (!project) throw new ApiError(403, 'No access to this project');
+  await assertOrgRole(db, userId, project.organization_id as string, roles);
+}
+
 // GET /api/organizations — orgs the current user belongs to
 router.get(
   '/organizations',
@@ -48,12 +59,7 @@ router.get(
 
     const roleMap = new Map(memberships.map((m) => [m.organization_id as string, m.role]));
 
-    const data = orgs.map((o) => ({
-      id: o.id,
-      name: o.name,
-      role: roleMap.get(o.id as string),
-      created_at: o.created_at,
-    }));
+    const data = orgs.map((o) => toPublicOrganization(o, roleMap.get(o.id as string)));
 
     res.json({ data });
   })
@@ -76,19 +82,16 @@ router.post(
       id: uuidv4(),
       organization_id: body.organization_id,
       name: body.name,
-      // 48-char hex api key (24 random bytes)
-      api_key: [...Array(48)].map(() => Math.floor(Math.random() * 16).toString(16)).join(''),
+      // No API key until an admin creates one. The first signing secret exists from the start;
+      // it is revealed only by a rotation (which returns it once).
+      api_key_hash: null,
+      api_key_prefix: null,
+      signing_secret: newEncryptedSigningSecret().encrypted,
       created_at: new Date(),
     };
 
     await db.collection('projects').insertOne(project);
-    res.status(201).json({
-      id: project.id,
-      organization_id: project.organization_id,
-      name: project.name,
-      api_key: project.api_key,
-      created_at: project.created_at,
-    });
+    res.status(201).json(toPublicProject(project));
   })
 );
 
@@ -107,15 +110,7 @@ router.get(
       .sort({ created_at: -1 })
       .toArray();
 
-    res.json({
-      data: projects.map((p) => ({
-        id: p.id,
-        organization_id: p.organization_id,
-        name: p.name,
-        api_key: p.api_key,
-        created_at: p.created_at,
-      })),
-    });
+    res.json({ data: projects.map(toPublicProject) });
   })
 );
 
@@ -127,10 +122,76 @@ router.get(
     const db = getDb();
     const project = await db.collection('projects').findOne({ id: req.params.id });
     if (!project) throw new ApiError(404, 'Project not found');
-    const { _id, ...rest } = project;
-    res.json(rest);
+    res.json(toPublicProject(project));
   })
 );
 
-export { assertProjectAccess, assertOrgMember };
+// POST /api/projects/:id/api-key — owner/admin. Replaces any previous key; the key is returned once.
+router.post(
+  '/projects/:id/api-key',
+  asyncHandler(async (req, res) => {
+    await assertProjectRole(req.user!.id, req.params.id, ADMIN_ROLES);
+    const { key, hash, prefix } = generateApiKey();
+    const result = await getDb()
+      .collection('projects')
+      .updateOne(
+        { id: req.params.id },
+        { $set: { api_key_hash: hash, api_key_prefix: prefix, api_key_created_at: new Date() }, $unset: { api_key: '' } }
+      );
+    if (result.matchedCount === 0) throw new ApiError(404, 'Project not found');
+    res.status(201).json({ key, prefix });
+  })
+);
+
+// DELETE /api/projects/:id/api-key — owner/admin. The project then has no key.
+router.delete(
+  '/projects/:id/api-key',
+  asyncHandler(async (req, res) => {
+    await assertProjectRole(req.user!.id, req.params.id, ADMIN_ROLES);
+    const result = await getDb()
+      .collection('projects')
+      .updateOne(
+        { id: req.params.id },
+        { $set: { api_key_hash: null, api_key_prefix: null }, $unset: { api_key: '', api_key_created_at: '' } }
+      );
+    if (result.matchedCount === 0) throw new ApiError(404, 'Project not found');
+    res.status(204).send();
+  })
+);
+
+// POST /api/projects/:id/signing-secret/rotate — owner/admin. The current secret stays valid as
+// `signing_secret_prev` for 24 h (deliveries sign with both). The new secret is returned once.
+// Also the way to give a project without a secret (v1 data before the backfill) its first one.
+router.post(
+  '/projects/:id/signing-secret/rotate',
+  asyncHandler(async (req, res) => {
+    await assertProjectRole(req.user!.id, req.params.id, ADMIN_ROLES);
+    const { secret, encrypted } = newEncryptedSigningSecret();
+    const hours = SIGNING_SECRET_OVERLAP_MS / 3_600_000;
+    // One pipeline update: the swap of current -> prev cannot interleave with another rotation.
+    const result = await getDb()
+      .collection('projects')
+      .updateOne({ id: req.params.id }, [
+        {
+          $set: {
+            signing_secret_prev: {
+              $cond: [{ $eq: [{ $type: '$signing_secret' }, 'string'] }, '$signing_secret', '$$REMOVE'],
+            },
+            signing_secret_prev_expires_at: {
+              $cond: [
+                { $eq: [{ $type: '$signing_secret' }, 'string'] },
+                { $dateAdd: { startDate: '$$NOW', unit: 'hour', amount: hours } },
+                '$$REMOVE',
+              ],
+            },
+            signing_secret: { $literal: encrypted },
+          },
+        },
+      ]);
+    if (result.matchedCount === 0) throw new ApiError(404, 'Project not found');
+    res.json({ secret });
+  })
+);
+
+export { assertProjectAccess, assertOrgMember, assertProjectRole };
 export default router;

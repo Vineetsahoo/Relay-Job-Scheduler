@@ -1,7 +1,8 @@
 import { Db } from 'mongodb';
 import { v4 as uuidv4 } from 'uuid';
 import { ClaimedJob } from '../types';
-import { attachReservation } from './slots';
+import { attachReservation, returnSlot } from './slots';
+import { LEASE_GRACE_MS, DEFAULT_TIMEOUT_MS } from './constants';
 
 /**
  * Fenced lease claim (spec 6.1, 6.2, B1, R7).
@@ -20,14 +21,17 @@ import { attachReservation } from './slots';
  * vanished by the time the job is claimed, the job is put back with a fenced
  * update, without consuming an attempt, and null is returned.
  *
+ * After the execution row is inserted the claim re-checks { id, fence,
+ * status: 'running' }. A cancel (or reaper) that landed between our running
+ * write and the reservation attach / execution insert found nothing to clean
+ * up, so we close our own execution row as failed 'cancelled', return the slot
+ * and return null instead of handing a dead job to a worker.
+ *
  * Reservation contract: whenever claimJob returns null OR throws, the caller
  * still owns the reservation and must call returnSlot(reservationId). That is
  * safe even if the reservation is already gone, because returnSlot only
  * decrements when it actually deletes a document.
  */
-
-const LEASE_GRACE_MS = 30_000;
-const DEFAULT_TIMEOUT_MS = 300_000;
 
 export async function claimJob(
   db: Db,
@@ -61,6 +65,7 @@ export async function claimJob(
   );
   if (!job) return null;
 
+  await deps.beforeAttach?.();
   const attached = await attachReservation(db, reservationId, job.id);
   if (!attached) {
     await putBack(db, job.id, job.fence);
@@ -81,6 +86,26 @@ export async function claimJob(
     throw err;
   }
 
+  await deps.beforeRecheck?.();
+  const still = await jobs.findOne(
+    { id: job.id, fence: job.fence, status: 'running' },
+    { projection: { _id: 1 } }
+  );
+  if (!still) {
+    await db.collection('job_executions').updateOne({ id: executionId, status: 'running' }, [
+      {
+        $set: {
+          status: 'failed',
+          finished_at: '$$NOW',
+          duration_ms: { $dateDiff: { startDate: '$started_at', endDate: '$$NOW', unit: 'millisecond' } },
+          error: { $literal: 'cancelled' },
+        },
+      },
+    ]);
+    await returnSlot(db, queueId, reservationId);
+    return null;
+  }
+
   const { _id, ...rest } = job as Record<string, any>;
   return { ...rest, reservation_id: reservationId, execution_id: executionId } as ClaimedJob;
 }
@@ -96,9 +121,13 @@ export interface ExecutionInsert {
 /** Test seam: lets tests make the execution-row insert fail. */
 export interface ClaimDeps {
   insertExecution?: (db: Db, row: ExecutionInsert) => Promise<void>;
+  /** Runs after the running write, before the reservation attach. */
+  beforeAttach?: () => Promise<void>;
+  /** Runs after the execution insert, before the still-running re-check. */
+  beforeRecheck?: () => Promise<void>;
 }
 
-async function insertExecution(db: Db, r: ExecutionInsert): Promise<void> {
+export async function insertExecution(db: Db, r: ExecutionInsert): Promise<void> {
   await db.collection('job_executions').updateOne(
     { id: r.executionId },
     [

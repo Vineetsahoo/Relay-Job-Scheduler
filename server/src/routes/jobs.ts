@@ -1,11 +1,13 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { v4 as uuidv4 } from 'uuid';
-import parser from 'cron-parser';
 import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertQueueAccess } from './queues';
 import { buildJobDoc, resolveQueueDefaults, resolveJobTimeoutMs } from '../core/jobDoc';
+import { insertJob, insertJobs } from '../core/createJobs';
+import { nextTick, validateCron } from '../core/cron';
+import { cancelJob, CancelContentionError } from '../core/cancel';
 import { getPageParams, paginatedResponse } from '../utils/pagination';
 
 const router = Router();
@@ -50,17 +52,6 @@ router.post(
 
     const db = getDb();
 
-    if (body.idempotency_key) {
-      const existing = await db.collection('jobs').findOne({
-        queue_id: body.queue_id,
-        idempotency_key: body.idempotency_key,
-      });
-      if (existing) {
-        const { _id, ...data } = existing as any;
-        return res.status(200).json({ ...data, deduplicated: true });
-      }
-    }
-
     const runAt = resolveRunAt(body.run_at, body.delay_seconds);
     const defaults = await resolveQueueDefaults(db, body.queue_id);
     const job = buildJobDoc({
@@ -74,8 +65,9 @@ router.post(
       timeoutMs: resolveJobTimeoutMs(body.type, body.payload, body.timeout_seconds, defaults.queueDefaultTimeoutSec),
     });
 
-    await db.collection('jobs').insertOne(job);
-    const { _id, ...data } = job as any;
+    const { job: result, deduplicated } = await insertJob(db, job);
+    const { _id, ...data } = result as any;
+    if (deduplicated) return res.status(200).json({ ...data, deduplicated: true });
     res.status(201).json(data);
   })
 );
@@ -91,6 +83,7 @@ const batchJobSchema = z.object({
         type: z.string().min(1).max(100),
         payload: z.record(z.any()).default({}),
         priority: z.number().int().default(0),
+        idempotency_key: z.string().max(255).optional(),
       })
     )
     .min(1)
@@ -113,6 +106,7 @@ router.post(
         type: j.type,
         payload: j.payload,
         priority: j.priority,
+        idempotencyKey: j.idempotency_key,
         runAt: now,
         retry: defaults.retry,
         timeoutMs: resolveJobTimeoutMs(j.type, j.payload, undefined, defaults.queueDefaultTimeoutSec),
@@ -120,9 +114,14 @@ router.post(
       })
     );
 
-    await db.collection('jobs').insertMany(jobs);
-    const inserted = jobs.map(({ _id, ...j }: any) => j);
-    res.status(201).json({ batch_id: batchId, count: inserted.length, jobs: inserted });
+    const results = await insertJobs(db, jobs);
+    const rows = results.map(({ job, deduplicated }) => {
+      const { _id, ...j } = job as any;
+      return { ...j, deduplicated };
+    });
+    // Nothing new was created when every row was a duplicate, so 200 rather than 201 (as for a single job).
+    const status = results.every((r) => r.deduplicated) ? 200 : 201;
+    res.status(status).json({ batch_id: batchId, count: rows.length, jobs: rows });
   })
 );
 
@@ -133,6 +132,16 @@ const recurringSchema = z.object({
   queue_id: z.string().uuid(),
   name: z.string().min(1).max(255),
   cron_expression: z.string().min(1),
+  timezone: z.string().min(1).default('UTC'),
+  priority: z.number().int().optional(),
+  retry: z
+    .object({
+      strategy: z.enum(['fixed', 'linear', 'exponential']),
+      base_delay_seconds: z.number().int().min(0),
+      max_delay_seconds: z.number().int().min(0),
+      max_attempts: z.number().int().min(1).max(100),
+    })
+    .optional(),
   job_type: z.string().min(1).max(100),
   payload: z.record(z.any()).default({}),
 });
@@ -143,12 +152,9 @@ router.post(
     const body = recurringSchema.parse(req.body);
     await assertQueueAccess(req.user!.id, body.queue_id);
 
-    let nextRun: Date;
-    try {
-      nextRun = parser.parseExpression(body.cron_expression, { utc: true }).next().toDate();
-    } catch {
-      throw new ApiError(400, `Invalid cron expression: ${body.cron_expression}`);
-    }
+    const check = validateCron(body.cron_expression, body.timezone);
+    if (!check.ok) throw new ApiError(400, check.error);
+    const nextRun = nextTick(body.cron_expression, body.timezone, new Date());
 
     const db = getDb();
     const scheduledJob = {
@@ -156,8 +162,11 @@ router.post(
       queue_id: body.queue_id,
       name: body.name,
       cron_expression: body.cron_expression,
+      timezone: body.timezone,
       job_type: body.job_type,
       payload: body.payload,
+      ...(body.priority !== undefined && { priority: body.priority }),
+      ...(body.retry && { retry: body.retry }),
       is_active: true,
       last_run_at: null,
       next_run_at: nextRun,
@@ -304,21 +313,25 @@ router.post(
   })
 );
 
-// POST /api/jobs/:id/cancel — cancel a job that hasn't started running yet
+// POST /api/jobs/:id/cancel — cancel a scheduled, queued, retrying or running job
 router.post(
   '/:id/cancel',
   asyncHandler(async (req, res) => {
     await assertJobAccess(req.user!.id, req.params.id);
 
     const db = getDb();
-    const result = await db.collection('jobs').findOneAndUpdate(
-      { id: req.params.id, status: { $in: ['queued', 'scheduled', 'retrying'] } },
-      { $set: { status: 'cancelled', updated_at: new Date() } },
-      { returnDocument: 'after' }
-    );
-
-    if (!result) {
-      throw new ApiError(400, 'Job cannot be cancelled in its current status');
+    let outcome: 'cancelled' | 'not_cancellable';
+    try {
+      outcome = await cancelJob(db, req.params.id);
+    } catch (err) {
+      if (err instanceof CancelContentionError) {
+        throw new ApiError(409, 'Job is changing state, retry');
+      }
+      throw err;
+    }
+    const result = await db.collection('jobs').findOne({ id: req.params.id });
+    if (outcome !== 'cancelled') {
+      throw new ApiError(409, `Job cannot be cancelled in status ${result?.status ?? 'unknown'}`);
     }
     const { _id, ...data } = result as any;
     res.json(data);

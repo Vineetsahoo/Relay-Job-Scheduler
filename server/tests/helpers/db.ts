@@ -5,6 +5,7 @@ import { randomBytes } from 'crypto';
 let replSet: MongoMemoryReplSet | undefined;
 let client: MongoClient | undefined;
 let db: Db | undefined;
+let connection: { uri: string; name: string } | undefined;
 
 /**
  * Starts a fresh, randomly named test database. Uses MONGO_URL when set
@@ -19,8 +20,16 @@ export async function startTestDb(): Promise<Db> {
   }
   client = new MongoClient(uri);
   await client.connect();
-  db = client.db(`relay_test_${randomBytes(6).toString('hex')}`);
+  const name = `relay_test_${randomBytes(6).toString('hex')}`;
+  db = client.db(name);
+  connection = { uri, name };
   return db;
+}
+
+/** Uri and database name of the running test db, for code that opens its own connection (connectDb). */
+export function testDbConnection(): { uri: string; name: string } {
+  if (!connection) throw new Error('startTestDb() has not run');
+  return connection;
 }
 
 /** Deletes all documents from every collection, keeping indexes. */
@@ -39,4 +48,5 @@ export async function stopTestDb(): Promise<void> {
   client = undefined;
   replSet = undefined;
   db = undefined;
+  connection = undefined;
 }

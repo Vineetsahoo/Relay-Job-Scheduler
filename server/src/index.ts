@@ -1,62 +1,32 @@
-import express from 'express';
-import cors from 'cors';
 import dotenv from 'dotenv';
-
-import authRoutes from './routes/auth';
-import projectRoutes from './routes/projects';
-import queueRoutes from './routes/queues';
-import jobRoutes from './routes/jobs';
-import workerRoutes from './routes/workers';
-import deadLetterRoutes from './routes/deadLetter';
-import dashboardRoutes from './routes/dashboard';
-import { requireAuth } from './middleware/auth';
-import { errorHandler } from './middleware/errors';
-import { connectDb } from './db/client';
+import { createApp } from './app';
+import { connectDb, closeDb } from './db/client';
+import { assertSchemaVersion } from './db/migrations';
 import { config, loadConfigOrExit } from './config';
 
 dotenv.config();
 loadConfigOrExit();
 
-const app = express();
-app.use(cors());
-app.use(express.json());
+async function main() {
+  const db = await connectDb();
+  await assertSchemaVersion(db); // refuses to serve a database that has not been migrated
+  const server = createApp().listen(config.port, () => console.log(`API server listening on port ${config.port}`));
 
-// Simple structured request logging
-app.use((req, res, next) => {
-  const start = Date.now();
-  res.on('finish', () => {
-    console.log(
-      JSON.stringify({
-        method: req.method,
-        path: req.path,
-        status: res.statusCode,
-        duration_ms: Date.now() - start,
-      })
-    );
-  });
-  next();
+  let shuttingDown = false;
+  for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+    process.on(sig, () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      console.log(`[api] received ${sig}, closing`);
+      server.close(() => {
+        closeDb().then(() => process.exit(0));
+      });
+      server.closeIdleConnections();
+    });
+  }
+}
+
+main().catch((err) => {
+  console.error('[startup] failed to start', err);
+  process.exit(1);
 });
-
-app.get('/health', (req, res) => res.json({ status: 'ok', time: new Date().toISOString() }));
-
-app.use('/api/auth', authRoutes);
-app.use('/api', requireAuth, projectRoutes);
-app.use('/api/queues', requireAuth, queueRoutes);
-app.use('/api/jobs', requireAuth, jobRoutes);
-app.use('/api/workers', requireAuth, workerRoutes);
-app.use('/api/dead-letter', requireAuth, deadLetterRoutes);
-app.use('/api/dashboard', requireAuth, dashboardRoutes);
-
-app.use((req, res) => res.status(404).json({ error: 'Not found' }));
-app.use(errorHandler);
-
-const PORT = config.port;
-
-connectDb()
-  .then(() => {
-    app.listen(PORT, () => console.log(`API server listening on port ${PORT}`));
-  })
-  .catch((err) => {
-    console.error('[startup] failed to connect to MongoDB', err);
-    process.exit(1);
-  });

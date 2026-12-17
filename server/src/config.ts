@@ -17,6 +17,8 @@ export interface Config {
   workerMetricsPort: number;
   allowRegistration: 'true' | 'false' | 'always';
   v1RateLimitPerSec: number;
+  /** Express `trust proxy`: false (default), true, or the number of proxy hops in front of the API. */
+  trustProxy: boolean | number;
   mongoUri: string;
   mongoDb: string;
   port: number;
@@ -76,6 +78,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     problems.push('RELAY_ALLOW_PRIVATE_TARGETS must be true or false');
   }
 
+  // TRUST_PROXY decides whether X-Forwarded-For is believed (it feeds req.ip and the login rate limit).
+  let trustProxy: boolean | number = false;
+  const rawTrust = (env.TRUST_PROXY ?? '').trim().toLowerCase();
+  if (rawTrust === 'true') trustProxy = true;
+  else if (rawTrust !== '' && rawTrust !== 'false') {
+    const hops = Number(rawTrust);
+    if (Number.isInteger(hops) && hops >= 0) trustProxy = hops === 0 ? false : hops;
+    else problems.push('TRUST_PROXY must be true, false or a number of proxy hops');
+  }
+
   const config: Config = {
     jwtSecret,
     encryptionKey,
@@ -89,6 +101,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     workerMetricsPort: int('WORKER_METRICS_PORT', 9464),
     allowRegistration: allowRegistration as Config['allowRegistration'],
     v1RateLimitPerSec: int('V1_RATE_LIMIT_PER_SEC', 50, 1),
+    trustProxy,
     mongoUri: env.MONGODB_URI || 'mongodb://localhost:27017',
     mongoDb: env.MONGODB_DB || 'job_scheduler',
     port: int('PORT', 4000),

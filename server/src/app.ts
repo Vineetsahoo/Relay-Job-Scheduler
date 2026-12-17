@@ -1,0 +1,116 @@
+import express, { Express, Request, Response } from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+
+import { createAuthRouter } from './routes/auth';
+import projectRoutes from './routes/projects';
+import queueRoutes from './routes/queues';
+import jobRoutes from './routes/jobs';
+import workerRoutes from './routes/workers';
+import deadLetterRoutes from './routes/deadLetter';
+import dashboardRoutes from './routes/dashboard';
+import { requireAuth } from './middleware/auth';
+import { errorHandler } from './middleware/errors';
+import { createIpRateLimiter } from './middleware/ipRateLimit';
+import { getDb } from './db/client';
+import { assertSchemaVersion, SCHEMA_VERSION } from './db/migrations';
+import { config, Config } from './config';
+
+/**
+ * The API application, built without listening (spec S10), so tests drive it with supertest
+ * and index.ts only has to connect, check the schema and listen.
+ *
+ * Order matters: helmet and request logging first, then the unauthenticated probes
+ * (/health, /ready), then the machine-facing mounts (/metrics, /v1) which bring their own
+ * body parsers and auth, and last the dashboard API under /api with CORS limited to
+ * DASHBOARD_ORIGIN, a 1 MB JSON limit, `Cache-Control: no-store` (responses are per user,
+ * and some carry a credential shown once), and requireAuth on everything but /api/auth.
+ * The 404 and error handlers close the stack.
+ */
+
+export type AppConfig = Pick<Config, 'dashboardOrigin' | 'trustProxy' | 'allowRegistration'>;
+
+const AUTH_ATTEMPTS_PER_MINUTE = 10;
+
+/** 200 when Mongo answers a ping, 503 otherwise. The body never says why. */
+async function health(_req: Request, res: Response) {
+  try {
+    await getDb().command({ ping: 1 });
+    res.json({ status: 'ok', time: new Date().toISOString() });
+  } catch {
+    res.status(503).json({ status: 'unavailable' });
+  }
+}
+
+/** 200 only when Mongo answers and the schema is migrated to this build's version. */
+async function ready(_req: Request, res: Response) {
+  try {
+    const db = getDb();
+    await db.command({ ping: 1 });
+    await assertSchemaVersion(db);
+    res.json({ status: 'ready', schema_version: SCHEMA_VERSION });
+  } catch {
+    res.status(503).json({ status: 'not_ready' });
+  }
+}
+
+export function createApp(cfg: AppConfig = config): Express {
+  const app = express();
+  // Off unless TRUST_PROXY says so: otherwise a client could send its own X-Forwarded-For
+  // and choose which rate-limit bucket it lands in.
+  app.set('trust proxy', cfg.trustProxy);
+  app.use(helmet());
+
+  // Simple structured request logging
+  app.use((req, res, next) => {
+    const start = Date.now();
+    res.on('finish', () => {
+      console.log(
+        JSON.stringify({
+          method: req.method,
+          path: req.path,
+          status: res.statusCode,
+          duration_ms: Date.now() - start,
+        })
+      );
+    });
+    next();
+  });
+
+  app.get('/health', health);
+  app.get('/ready', ready);
+
+  // TODO(Task 7.1): app.get('/metrics', metricsAuth, metricsHandler) goes here.
+  // TODO(Task 5.2): app.use('/v1', createV1Router()) goes here, before the /api stack, because
+  // /v1 has its own body limits (300 KB single job, 5 MB batch) and API-key auth, not cors/JWT.
+
+  // Origin is matched exactly. With a plain string `cors` would send the configured origin back to
+  // every caller; the function form sends no Access-Control-Allow-Origin at all to other origins.
+  app.use(
+    '/api',
+    cors({ origin: (origin, cb) => cb(null, origin === cfg.dashboardOrigin) }),
+    express.json({ limit: '1mb' }),
+    (_req, res, next) => {
+      res.setHeader('Cache-Control', 'no-store');
+      next();
+    }
+  );
+
+  const authRouter = createAuthRouter({
+    allowRegistration: cfg.allowRegistration,
+    // Separate buckets: failed logins must not use up registrations, and the reverse.
+    loginLimiter: createIpRateLimiter({ max: AUTH_ATTEMPTS_PER_MINUTE, windowMs: 60_000 }),
+    registerLimiter: createIpRateLimiter({ max: AUTH_ATTEMPTS_PER_MINUTE, windowMs: 60_000 }),
+  });
+  app.use('/api/auth', authRouter);
+  app.use('/api', requireAuth, projectRoutes);
+  app.use('/api/queues', requireAuth, queueRoutes);
+  app.use('/api/jobs', requireAuth, jobRoutes);
+  app.use('/api/workers', requireAuth, workerRoutes);
+  app.use('/api/dead-letter', requireAuth, deadLetterRoutes);
+  app.use('/api/dashboard', requireAuth, dashboardRoutes);
+
+  app.use((_req, res) => res.status(404).json({ error: 'Not found' }));
+  app.use(errorHandler);
+  return app;
+}

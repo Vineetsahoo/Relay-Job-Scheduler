@@ -119,7 +119,9 @@ router.post(
       const { _id, ...j } = job as any;
       return { ...j, deduplicated };
     });
-    res.status(201).json({ batch_id: batchId, count: rows.length, jobs: rows });
+    // Nothing new was created when every row was a duplicate, so 200 rather than 201 (as for a single job).
+    const status = results.every((r) => r.deduplicated) ? 200 : 201;
+    res.status(status).json({ batch_id: batchId, count: rows.length, jobs: rows });
   })
 );
 

@@ -140,7 +140,7 @@ describe('deliverHttp', () => {
         res.end();
       },
       '/loop': (_q, res) => {
-        res.statusCode = 302;
+        res.statusCode = 307;
         res.setHeader('Location', '/loop');
         res.end();
       },
@@ -157,6 +157,90 @@ describe('deliverHttp', () => {
       expect(err.reason).toBe('too_many_redirects');
     } finally {
       await other.close();
+    }
+  });
+
+  it.each(['日本語 queue', 'line1\r\nInjected: 1', 'café'])('delivers with an ASCII-safe Relay-Queue for queue %j', async (queueName) => {
+    rx = await startReceiver({ '/h': (_q, res) => res.end('ok') });
+    const out: any = await deliverHttp({ ...ctxOf({ url: `${rx.url}/h`, body: { a: 1 } }), queueName }, deps());
+    expect(out.httpStatus).toBe(200);
+    const h = String(rx.requests[0].headers['relay-queue']);
+    expect(h).toMatch(/^[\x21-\x7e]+$/);
+    expect(decodeURIComponent(h)).toBe(queueName);
+    expect(rx.requests[0].headers.injected).toBeUndefined();
+  });
+
+  it('an unbuildable request (bad user header value) is non-retryable invalid_request', async () => {
+    rx = await startReceiver();
+    // Passes the schema (no control chars) but is not a valid ByteString.
+    const headers_enc = encryptString(JSON.stringify({ 'X-Name': '日本語' }));
+    const err: any = await deliverHttp(ctxOf({ url: `${rx.url}/x`, headers_enc }), deps()).catch((e) => e);
+    expect(err).toBeInstanceOf(NonRetryableError);
+    expect(err.reason).toBe('invalid_request');
+    expect(rx.requests).toHaveLength(0);
+  });
+
+  describe('redirect statuses', () => {
+    const redirectTo = (status: number, target: () => string) => ({
+      '/r': (_q: any, res: any) => {
+        res.statusCode = status;
+        res.setHeader('Location', target());
+        res.end();
+      },
+    });
+
+    it.each([
+      ['POST', 301],
+      ['DELETE', 302],
+      ['POST', 303],
+    ])('%s -> %s is non-retryable unsupported_redirect and the target is never hit', async (method, status) => {
+      const other = await startReceiver({ '/t': (_q, res) => res.end('hit') });
+      try {
+        rx = await startReceiver(redirectTo(status, () => `${other.url}/t?token=abc#frag`));
+        const err: any = await deliverHttp(ctxOf({ url: `${rx.url}/r`, method, body: { a: 1 } }), deps()).catch((e) => e);
+        expect(err).toBeInstanceOf(NonRetryableError);
+        expect(err.reason).toBe('unsupported_redirect');
+        expect(err.message).toContain(String(status));
+        expect(err.message).not.toMatch(/token|abc|frag/);
+        expect(other.requests).toHaveLength(0);
+      } finally {
+        await other.close();
+      }
+    });
+
+    it('POST -> 307 delivers the same body to the target', async () => {
+      const other = await startReceiver({ '/t': (_q, res) => res.end('hit') });
+      try {
+        rx = await startReceiver(redirectTo(307, () => `${other.url}/t`));
+        const out: any = await deliverHttp(ctxOf({ url: `${rx.url}/r`, body: { a: 1 } }), deps());
+        expect(out.result.body).toBe('hit');
+        expect(other.requests[0].method).toBe('POST');
+        expect(other.requests[0].body.toString()).toBe('{"a":1}');
+      } finally {
+        await other.close();
+      }
+    });
+
+    it('a Location with embedded credentials is ssrf_blocked and the message does not leak them', async () => {
+      rx = await startReceiver(redirectTo(302, () => 'http://user:hunter2@127.0.0.1:9/t'));
+      const err: any = await deliverHttp(ctxOf({ url: `${rx.url}/r` }), deps()).catch((e) => e);
+      expect(err.reason).toBe('ssrf_blocked');
+      expect(err.message).not.toContain('hunter2');
+    });
+
+    it.each(['file:///etc/passwd', 'data:text/plain,hi'])('Location %s is rejected as ssrf_blocked', async (loc) => {
+      rx = await startReceiver(redirectTo(307, () => loc));
+      const err: any = await deliverHttp(ctxOf({ url: `${rx.url}/r` }), deps()).catch((e) => e);
+      expect(err.reason).toBe('ssrf_blocked');
+    });
+  });
+
+  it('invalid-headers errors never contain decrypted content', async () => {
+    rx = await startReceiver();
+    for (const plain of [JSON.stringify({ 'X-A': 'sekret\r\nvalue' }), 'sekret not json']) {
+      const err: any = await deliverHttp(ctxOf({ url: `${rx.url}/x`, headers_enc: encryptString(plain) }), deps()).catch((e) => e);
+      expect(err.reason).toBe('invalid_headers');
+      expect(err.message).not.toContain('sekret');
     }
   });
 

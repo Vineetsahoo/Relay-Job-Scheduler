@@ -5,9 +5,9 @@ import { startReceiver, Receiver } from '../helpers/receiver';
 import { RelayWorker } from '../../src/core/runner';
 import { reserveSlot } from '../../src/core/slots';
 import { claimJob } from '../../src/core/claim';
-import { registerHandler, sleep } from '../../src/jobs/handlers';
+import { registerHandler, getHandler, sleep } from '../../src/jobs/handlers';
 import { leakedTimers } from '../helpers/timers';
-import { deliverHttp, httpPayloadSchema, setLegacyGuardForTests } from '../../src/delivery/http';
+import { deliverHttp, httpPayloadSchema, createLegacyHttpRequestHandler } from '../../src/delivery/http';
 import { verifySignature } from '../../src/delivery/signing';
 import { encryptString } from '../../src/security/crypto';
 import { SCHEMA_VERSION } from '../../src/db/migrations';
@@ -23,13 +23,15 @@ describe('http job type through the runner', () => {
   let secrets = [SECRET];
   const workers: RelayWorker[] = [];
 
+  const originalLegacy = getHandler('http_request')!; // the real registered default (config guard)
   beforeAll(async () => {
     db = await startTestDb();
+    registerHandler('http_request', createLegacyHttpRequestHandler({ allowedHosts: [], allowPrivate: true }));
     // Same wiring as production, with injected secrets and guard (no global db/config needed).
     registerHandler('http', (ctx) => deliverHttp(ctx, { getSigningSecrets: async () => secrets, guard }));
   }, 120000);
   afterAll(async () => {
-    setLegacyGuardForTests(null);
+    registerHandler('http_request', originalLegacy);
     await stopTestDb();
   });
   beforeEach(async () => {
@@ -37,7 +39,6 @@ describe('http job type through the runner', () => {
     await db.collection('meta').insertOne({ key: 'schema_version', value: SCHEMA_VERSION });
     guard = { allowedHosts: [], allowPrivate: true };
     secrets = [SECRET];
-    setLegacyGuardForTests(guard);
   });
   afterEach(async () => {
     await rx?.close();
@@ -214,7 +215,7 @@ describe('http job type through the runner', () => {
   });
 
   it('legacy http_request to a private address with the default guard is dead-lettered as ssrf_blocked', async () => {
-    setLegacyGuardForTests(null); // config-derived guard: private targets off under test
+    registerHandler('http_request', originalLegacy); // config-derived guard: private targets off under test
     const { job, dlq } = await run('http_request', { url: 'http://10.0.0.5/' });
     expect(job.status).toBe('dead_letter');
     expect(dlq?.reason).toBe('ssrf_blocked');

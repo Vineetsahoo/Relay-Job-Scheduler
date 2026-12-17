@@ -60,13 +60,26 @@ function loadUserHeaders(payload: Record<string, any>): Record<string, string> {
   const enc = payload.headers_enc;
   if (enc === undefined || enc === null) return {};
   try {
-    if (typeof enc !== 'string') throw new Error('headers_enc is not a string');
+    if (typeof enc !== 'string') throw new NonRetryableError('Stored headers are invalid (not a string)', { reason: 'invalid_headers' });
     const parsed = userHeadersSchema.safeParse(JSON.parse(decryptString(enc)));
-    if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? 'invalid');
+    if (!parsed.success) {
+      // Issue paths and our own static messages only: never any decrypted value.
+      const issues = parsed.error.issues.slice(0, 3).map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`);
+      throw new NonRetryableError(`Stored headers are invalid (${issues.join('; ')})`, { reason: 'invalid_headers' });
+    }
     return parsed.data;
-  } catch (err: any) {
-    throw new NonRetryableError(`Stored headers are invalid: ${err?.message ?? err}`, { reason: 'invalid_headers' });
+  } catch (err) {
+    if (err instanceof NonRetryableError) throw err;
+    // Decrypt or JSON failures can echo content; say nothing about it.
+    throw new NonRetryableError('Stored headers could not be decrypted or parsed', { reason: 'invalid_headers' });
   }
+}
+
+/** A Location safe to put in an error: no userinfo, query or fragment, and bounded length. */
+function describeTarget(u: URL | undefined): string {
+  if (!u) return '(unparseable Location)';
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return `a ${u.protocol} URL`;
+  return `${u.origin}${u.pathname}`.slice(0, 200);
 }
 
 function isAbort(err: unknown, signal: AbortSignal): boolean {
@@ -107,7 +120,7 @@ export async function deliverHttp(ctx: JobContext, deps: HttpDeps): Promise<Hand
       const relay: Record<string, string> = {
         'Relay-Job-Id': ctx.jobId,
         'Relay-Attempt': String(ctx.attempt),
-        'Relay-Queue': ctx.queueName,
+        'Relay-Queue': encodeURIComponent(ctx.queueName), // queue names are free-form; keep the header ASCII-safe
         'Relay-Timestamp': String(ts),
         'Relay-Signature': buildSignatureHeader(secrets, ts, curBody),
       };
@@ -128,6 +141,11 @@ export async function deliverHttp(ctx: JobContext, deps: HttpDeps): Promise<Hand
         if (isAbort(err, signal)) throw err;
         const blocked = findCause(err, SsrfBlockedError);
         if (blocked) throw blocked;
+        // undici rejects an invalid header or method with a bare TypeError (no `cause`) before any I/O;
+        // a transport failure is "fetch failed" with a cause. Retrying a request that cannot be built is pointless.
+        if (err instanceof TypeError && !(err as any).cause && (err as any).message !== 'fetch failed') {
+          throw new NonRetryableError(`Request could not be constructed: ${(err as any).message}`, { reason: 'invalid_request' });
+        }
         throw new RetryableError(`Network error: ${(err as any)?.cause?.message ?? (err as any)?.message ?? err}`);
       }
 
@@ -138,17 +156,25 @@ export async function deliverHttp(ctx: JobContext, deps: HttpDeps): Promise<Hand
         if (hop >= MAX_REDIRECTS) {
           throw new NonRetryableError(`More than ${MAX_REDIRECTS} redirects`, { reason: 'too_many_redirects' });
         }
-        let next: URL;
+        let next: URL | undefined;
         try {
           next = new URL(location, current);
         } catch {
+          next = undefined;
+        }
+        // A forbidden target is reported as ssrf_blocked whatever the status (Review Focus 1).
+        if (next) assertUrlAllowed(next, deps.guard);
+        if (status !== 307 && status !== 308) {
+          // 301/302/303 would turn the request into a bodyless GET, so the receiver would never get the event.
+          throw new NonRetryableError(
+            `HTTP ${status} redirect to ${describeTarget(next)} is not followed; use 307 or 308 to keep the method and body`,
+            { reason: 'unsupported_redirect', httpStatus: status },
+          );
+        }
+        if (!next) {
           throw new NonRetryableError('Redirect Location is not a valid URL', { reason: 'non_retryable_status', httpStatus: status });
         }
         if (next.origin !== current.origin) curUser = {}; // never forward user headers (auth) cross-origin
-        if (status === 303 || ((status === 301 || status === 302) && curMethod !== 'GET')) {
-          curMethod = 'GET';
-          curBody = Buffer.alloc(0);
-        }
         current = next;
         continue;
       }
@@ -204,14 +230,13 @@ export async function getProjectSigningSecrets(db: Db, projectId: string, now: D
 }
 
 /** The legacy `http_request` demo handler: guarded and abortable, but GET + any non-2xx retries. */
-export async function legacyHttpRequest(ctx: JobContext): Promise<HandlerResult> {
-  return legacyWithGuard(ctx, guardOverride ?? { allowedHosts: config.allowedHosts, allowPrivate: config.allowPrivateTargets });
+export function createLegacyHttpRequestHandler(guard: GuardOptions): (ctx: JobContext) => Promise<HandlerResult> {
+  return (ctx) => legacyWithGuard(ctx, guard);
 }
 
-let guardOverride: GuardOptions | null = null;
-/** Test seam only: lets runner-level tests reach a local receiver; null restores the config-derived guard. */
-export function setLegacyGuardForTests(g: GuardOptions | null): void {
-  guardOverride = g;
+/** The registered default: the guard comes from config (RELAY_ALLOWED_HOSTS, RELAY_ALLOW_PRIVATE_TARGETS). */
+export function legacyHttpRequest(ctx: JobContext): Promise<HandlerResult> {
+  return createLegacyHttpRequestHandler({ allowedHosts: config.allowedHosts, allowPrivate: config.allowPrivateTargets })(ctx);
 }
 
 export async function legacyWithGuard(ctx: JobContext, guard: GuardOptions): Promise<HandlerResult> {

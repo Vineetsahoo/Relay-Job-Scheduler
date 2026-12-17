@@ -7,6 +7,7 @@ import { claimJob } from '../../src/core/claim';
 import { renewLease } from '../../src/core/lease';
 import { registerHandler, NonRetryableError, sleep } from '../../src/jobs/handlers';
 import { SCHEMA_VERSION } from '../../src/db/migrations';
+import { leakedTimers } from '../helpers/timers';
 
 const RETRY = { strategy: 'fixed', base_delay_seconds: 10, max_delay_seconds: 100, max_attempts: 3 };
 
@@ -67,8 +68,6 @@ describe('RelayWorker', () => {
     return claimed;
   }
 
-  const timeouts = () => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
-
   it('timeout aborts the handler and clears timers (B5)', async () => {
     let sawAborted = false;
     registerHandler('t_timeout', async (ctx) => {
@@ -78,13 +77,13 @@ describe('RelayWorker', () => {
     const { queue } = await makeOrgProjectQueue(db);
     const w = mk();
     const claimed = await claim(w, queue, 't_timeout', { timeout_ms: 200 });
-    const before = timeouts();
-    await w.execute(claimed);
+    // Only timers created while the attempt runs are counted, so unrelated pollers or keep-alives cannot flake this.
+    const { leaked } = await leakedTimers(() => w.execute(claimed));
     expect(sawAborted).toBe(true);
     const job = await getJob(claimed.id);
     expect(job.status).toBe('retrying');
     expect(job.error).toBe('Job timed out after 200ms');
-    expect(timeouts()).toBeLessThanOrEqual(before);
+    expect(leaked).toBe(0);
     expect(w.activeCount).toBe(0);
   });
 

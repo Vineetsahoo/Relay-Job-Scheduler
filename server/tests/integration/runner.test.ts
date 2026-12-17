@@ -129,7 +129,10 @@ describe('RelayWorker', () => {
     expect(after.attempt_count).toBe(0);
     expect(after.release_count).toBe(1);
     expect(await runningCount(queue.id)).toBe(0);
-    expect(w.activeCount).toBe(0);
+    // stop() waits for in-flight executions only up to the (here 100 ms) deadline; the entry is
+    // removed in execute()'s finally, which can land a tick later on a slow runner.
+    await waitFor(() => w.activeCount === 0);
+    expect(await w.pollOnce()).toBe(0); // stopped: no further claims
   });
 
   it('transient renewal error does not abort (R6)', async () => {

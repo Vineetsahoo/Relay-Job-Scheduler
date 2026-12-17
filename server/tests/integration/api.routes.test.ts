@@ -6,6 +6,7 @@ import { addMember, bearer } from '../helpers/api';
 import { createApp } from '../../src/app';
 import { connectDb, closeDb } from '../../src/db/client';
 import { SCHEMA_VERSION } from '../../src/db/migrations';
+import { ensureIndexes } from '../../src/db/indexes';
 import { RelayWorker } from '../../src/core/runner';
 
 async function waitFor(cond: () => Promise<boolean> | boolean, ms = 8000): Promise<void> {
@@ -24,6 +25,7 @@ describe('api routes', () => {
 
   beforeAll(async () => {
     db = await startTestDb();
+    await ensureIndexes(db); // the unique idempotency and email indexes are what the routes rely on
     const { uri, name } = testDbConnection();
     await connectDb(uri, name);
   }, 120000);

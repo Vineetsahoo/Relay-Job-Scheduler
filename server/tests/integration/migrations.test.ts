@@ -4,6 +4,7 @@ import { startTestDb, stopTestDb } from '../helpers/db';
 import { makeOrgProjectQueue, makeJob } from '../helpers/factories';
 import { ensureIndexes, INDEX_SPECS } from '../../src/db/indexes';
 import { RelayWorker } from '../../src/core/runner';
+import { decryptString } from '../../src/security/crypto';
 import { runMigrations, assertSchemaVersion, SCHEMA_VERSION } from '../../src/db/migrations';
 
 jest.setTimeout(60000); // index builds on Mongo 7 can be slow on shared CI runners
@@ -184,7 +185,10 @@ describe('indexes and migrations', () => {
   it('project key reset (spec 6.8)', async () => {
     // Two projects: unsetting api_key while the unique index existed would collide on null.
     const one = await makeOrgProjectQueue(db);
-    await makeOrgProjectQueue(db);
+    const two = await makeOrgProjectQueue(db);
+    // Factory projects are v2-shaped; give them the v1 plaintext key.
+    await db.collection('projects').updateOne({ id: one.project.id }, { $set: { api_key: 'legacy-key-1' } });
+    await db.collection('projects').updateOne({ id: two.project.id }, { $set: { api_key: 'legacy-key-2' } });
     await db.collection('projects').createIndex({ api_key: 1 }, { unique: true });
     await runMigrations(db);
 
@@ -194,6 +198,36 @@ describe('indexes and migrations', () => {
     expect(hashIx?.unique).toBe(true);
     expect(hashIx?.partialFilterExpression).toEqual({ api_key_hash: { $type: 'string' } });
     expect(await db.collection('projects').findOne({ id: one.project.id })).not.toHaveProperty('api_key');
+  });
+
+  /** A project as v1 left it: no signing_secret field at all. */
+  const makeV1Project = async () => {
+    const made = await makeOrgProjectQueue(db);
+    await db.collection('projects').updateOne({ id: made.project.id }, { $unset: { signing_secret: '' } });
+    return made;
+  };
+
+  it('backfills a signing secret for v1 projects, once, and keeps existing ones', async () => {
+    const key = Buffer.alloc(32, 7);
+    const v1 = await makeV1Project();
+    const v2 = await makeOrgProjectQueue(db);
+    const before = (await db.collection('projects').findOne({ id: v2.project.id }))!.signing_secret;
+    expect(await db.collection('projects').findOne({ id: v1.project.id })).not.toHaveProperty('signing_secret');
+
+    expect((await runMigrations(db, { encryptionKey: key })).signingSecretsGenerated).toBe(1);
+    const stored = (await db.collection('projects').findOne({ id: v1.project.id }))!.signing_secret as string;
+    expect(stored).toMatch(/^v1:/);
+    expect(decryptString(stored, key)).toMatch(/^whsec_/);
+    expect((await db.collection('projects').findOne({ id: v2.project.id }))!.signing_secret).toBe(before);
+
+    expect((await runMigrations(db, { encryptionKey: key })).signingSecretsGenerated).toBe(0);
+    expect((await db.collection('projects').findOne({ id: v1.project.id }))!.signing_secret).toBe(stored);
+  });
+
+  it('skips the signing secret backfill when no encryption key is given', async () => {
+    const v1 = await makeV1Project();
+    expect((await runMigrations(db)).signingSecretsGenerated).toBe(0);
+    expect(await db.collection('projects').findOne({ id: v1.project.id })).not.toHaveProperty('signing_secret');
   });
 
   it('is idempotent', async () => {
@@ -211,7 +245,13 @@ describe('indexes and migrations', () => {
     });
     const first = await snapshot();
     const second = await runMigrations(db);
-    expect(second).toEqual({ duplicatesCleared: 0, jobsBackfilled: 0, claimedRequeued: 0, runningLeasesExpired: 0 });
+    expect(second).toEqual({
+      duplicatesCleared: 0,
+      jobsBackfilled: 0,
+      claimedRequeued: 0,
+      runningLeasesExpired: 0,
+      signingSecretsGenerated: 0,
+    });
     expect(await snapshot()).toEqual(first);
   });
 

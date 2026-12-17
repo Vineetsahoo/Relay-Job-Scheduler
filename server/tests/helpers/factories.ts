@@ -1,5 +1,9 @@
 import { Db } from 'mongodb';
 import { v4 as uuidv4 } from 'uuid';
+import { encryptString } from '../../src/security/crypto';
+
+/** The plaintext of the signing secret every factory project is created with. */
+export const TEST_SIGNING_SECRET = 'whsec_factory_test_secret';
 
 export type Doc = Record<string, any>;
 export type JobDoc = Doc;
@@ -38,7 +42,9 @@ export async function makeOrgProjectQueue(
     id: uuidv4(),
     organization_id: org.id,
     name: 'Test Project',
-    api_key: uuidv4().replace(/-/g, '') + uuidv4().replace(/-/g, '').slice(0, 16),
+    api_key_hash: null,
+    api_key_prefix: null,
+    signing_secret: encryptString(TEST_SIGNING_SECRET),
     created_at: now,
     ...overrides.project,
   };

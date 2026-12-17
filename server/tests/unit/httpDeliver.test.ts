@@ -1,6 +1,7 @@
-import { deliverHttp, httpPayloadSchema, getProjectSigningSecrets } from '../../src/delivery/http';
+import { deliverHttp, httpPayloadSchema } from '../../src/delivery/http';
 import { verifySignature } from '../../src/delivery/signing';
 import { encryptString } from '../../src/security/crypto';
+import { SigningSecretError } from '../../src/security/apiKeys';
 import { JobContext, NonRetryableError, RetryableError, registerHandler, getHandler } from '../../src/jobs/handlers';
 import { startReceiver, Receiver } from '../helpers/receiver';
 import { leakedTimers } from '../helpers/timers';
@@ -265,6 +266,23 @@ describe('deliverHttp', () => {
     expect(err.reason).toBe('no_signing_secret');
   });
 
+  it('an undecryptable stored secret is non-retryable invalid_signing_secret', async () => {
+    const getSigningSecrets = async () => {
+      throw new SigningSecretError();
+    };
+    const err: any = await deliverHttp(ctxOf({ url: 'http://127.0.0.1:1/' }), deps({ getSigningSecrets })).catch((e) => e);
+    expect(err).toBeInstanceOf(NonRetryableError);
+    expect(err.reason).toBe('invalid_signing_secret');
+  });
+
+  it('a database error while loading secrets stays retryable (not wrapped)', async () => {
+    const getSigningSecrets = async () => {
+      throw new Error('connection reset');
+    };
+    const err: any = await deliverHttp(ctxOf({ url: 'http://127.0.0.1:1/' }), deps({ getSigningSecrets })).catch((e) => e);
+    expect(err).not.toBeInstanceOf(NonRetryableError);
+  });
+
   it('receiver that never sends headers: abort is rethrown, socket closed, no timers (Review Focus 2)', async () => {
     rx = await startReceiver({ '/hang': () => undefined });
     const ac = new AbortController();
@@ -316,23 +334,6 @@ describe('httpPayloadSchema', () => {
     expect(httpPayloadSchema.safeParse({ url: 'https://a.example', timeout_seconds: 0 }).success).toBe(false);
     expect(httpPayloadSchema.safeParse({ url: 'https://a.example', headers: { 'Relay-Signature': 'x' } }).success).toBe(false);
     expect(httpPayloadSchema.safeParse({ url: 'https://a.example', method: 'TRACE' }).success).toBe(false);
-  });
-});
-
-describe('getProjectSigningSecrets', () => {
-  const dbWith = (doc: any) => ({ collection: () => ({ findOne: async () => doc }) }) as any;
-  it('decrypts, keeps order, skips expired entries and tolerates absence', async () => {
-    const now = new Date('2026-01-02T00:00:00Z');
-    const doc = {
-      signing_secrets: [
-        { secret_enc: encryptString('new') },
-        { secret_enc: encryptString('old'), expires_at: new Date('2026-01-02T12:00:00Z') },
-        { secret_enc: encryptString('dead'), expires_at: new Date('2026-01-01T00:00:00Z') },
-      ],
-    };
-    expect(await getProjectSigningSecrets(dbWith(doc), 'p', now)).toEqual(['new', 'old']);
-    expect(await getProjectSigningSecrets(dbWith({}), 'p', now)).toEqual([]);
-    expect(await getProjectSigningSecrets(dbWith(null), 'p', now)).toEqual([]);
   });
 });
 

@@ -1,12 +1,12 @@
 import { z } from 'zod';
 import { fetch, Agent } from 'undici';
-import { Db } from 'mongodb';
 import { JobContext, HandlerResult, NonRetryableError, RetryableError } from '../jobs/handlers';
 import { assertUrlAllowed, createGuardedDispatcher, GuardOptions, SsrfBlockedError } from './ssrf';
 import { buildSignatureHeader } from './signing';
 import { mergeHeaders, userHeadersSchema } from './headers';
 import { readCapped, parseRetryAfter } from './body';
 import { decryptString } from '../security/crypto';
+import { SigningSecretError } from '../security/apiKeys';
 import { config } from '../config';
 
 /**
@@ -100,7 +100,16 @@ export async function deliverHttp(ctx: JobContext, deps: HttpDeps): Promise<Hand
     throw new NonRetryableError('payload.url is not a valid URL', { reason: 'invalid_payload' });
   }
   const userHeaders = loadUserHeaders(payload);
-  const secrets = await deps.getSigningSecrets(ctx.projectId);
+  let secrets: string[];
+  try {
+    secrets = await deps.getSigningSecrets(ctx.projectId);
+  } catch (err) {
+    // A corrupt blob or wrong key cannot be fixed by retrying; a database error can.
+    if (err instanceof SigningSecretError) {
+      throw new NonRetryableError('Project signing secret could not be decrypted', { reason: 'invalid_signing_secret' });
+    }
+    throw err;
+  }
   if (!secrets || secrets.length === 0) {
     throw new NonRetryableError('Project has no active signing secret', { reason: 'no_signing_secret' });
   }
@@ -209,24 +218,6 @@ export async function deliverHttp(ctx: JobContext, deps: HttpDeps): Promise<Hand
     // destroy (not close): drop sockets now, including any still held by an aborted request.
     await dispatcher.destroy().catch(() => undefined);
   }
-}
-
-/**
- * Production signing secrets: the project's `signing_secrets` array, newest first, each
- * `{ secret_enc, created_at, expires_at? }`. During a rotation the old entry keeps an
- * `expires_at` 24 h out and is sent alongside the new one; expired entries are skipped.
- * Task 5.x owns creating and rotating them.
- */
-export async function getProjectSigningSecrets(db: Db, projectId: string, now: Date = new Date()): Promise<string[]> {
-  const project = await db.collection('projects').findOne({ id: projectId }, { projection: { signing_secrets: 1 } });
-  const entries: any[] = Array.isArray(project?.signing_secrets) ? project!.signing_secrets : [];
-  const secrets: string[] = [];
-  for (const e of entries) {
-    if (e?.expires_at && new Date(e.expires_at).getTime() <= now.getTime()) continue;
-    if (typeof e?.secret_enc !== 'string') continue;
-    secrets.push(decryptString(e.secret_enc));
-  }
-  return secrets;
 }
 
 /** The legacy `http_request` demo handler: guarded and abortable, but GET + any non-2xx retries. */

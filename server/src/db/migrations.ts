@@ -1,6 +1,8 @@
 import { v4 as uuidv4 } from 'uuid';
 import { Db } from 'mongodb';
 import { dropIndexIfExists, ensureIndexes } from './indexes';
+import { encryptString } from '../security/crypto';
+import { generateSigningSecret } from '../security/apiKeys';
 
 export const SCHEMA_VERSION = 2;
 
@@ -9,6 +11,12 @@ export interface MigrationReport {
   jobsBackfilled: number;
   claimedRequeued: number;
   runningLeasesExpired: number;
+  signingSecretsGenerated: number;
+}
+
+export interface MigrationOptions {
+  /** 32-byte RELAY_ENCRYPTION_KEY. Without it the signing secret backfill is skipped (re-run with it). */
+  encryptionKey?: Buffer;
 }
 
 const DEFAULT_TIMEOUT_MS = 300_000;
@@ -171,21 +179,42 @@ async function resetProjectKeys(db: Db): Promise<void> {
 }
 
 /**
+ * v1 projects have no signing secret, so `http` jobs would dead-letter with no_signing_secret.
+ * Generates and stores an encrypted one for each. The filter on `signing_secret: null` makes
+ * it idempotent and safe against a concurrent rotation. Returns how many were written.
+ */
+async function backfillSigningSecrets(db: Db, key: Buffer): Promise<number> {
+  const projects = db.collection('projects');
+  const missing = await projects.find({ signing_secret: null }, { projection: { id: 1 } }).toArray();
+  let written = 0;
+  for (const p of missing) {
+    const res = await projects.updateOne(
+      { id: p.id, signing_secret: null },
+      { $set: { signing_secret: encryptString(generateSigningSecret(), key) } }
+    );
+    written += res.modifiedCount;
+  }
+  return written;
+}
+
+/**
  * Upgrades a v1 database to schema v2. Idempotent. All v1 workers must be
  * stopped first (R2). No multi-document transactions are used: every step is
  * safe to repeat.
  */
-export async function runMigrations(db: Db): Promise<MigrationReport> {
+export async function runMigrations(db: Db, opts: MigrationOptions = {}): Promise<MigrationReport> {
   const report: MigrationReport = {
     duplicatesCleared: 0,
     jobsBackfilled: 0,
     claimedRequeued: 0,
     runningLeasesExpired: 0,
+    signingSecretsGenerated: 0,
   };
 
   // Must precede the unique idempotency index build.
   report.duplicatesCleared = await clearDuplicateIdempotencyKeys(db);
   await resetProjectKeys(db);
+  if (opts.encryptionKey) report.signingSecretsGenerated = await backfillSigningSecrets(db, opts.encryptionKey);
   // v1 claim index (superseded by the priority-first one in ensureIndexes).
   await dropIndexIfExists(db, 'jobs', 'queue_id_1_status_1_run_at_1_priority_-1');
   await ensureIndexes(db);

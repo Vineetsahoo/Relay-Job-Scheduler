@@ -1,6 +1,6 @@
 import { Db } from 'mongodb';
 import { startTestDb, resetDb, stopTestDb } from '../helpers/db';
-import { makeOrgProjectQueue, makeJob } from '../helpers/factories';
+import { makeOrgProjectQueue, makeJob, TEST_SIGNING_SECRET } from '../helpers/factories';
 import { startReceiver, Receiver } from '../helpers/receiver';
 import { RelayWorker } from '../../src/core/runner';
 import { reserveSlot } from '../../src/core/slots';
@@ -10,25 +10,29 @@ import { leakedTimers } from '../helpers/timers';
 import { deliverHttp, httpPayloadSchema, createLegacyHttpRequestHandler } from '../../src/delivery/http';
 import { verifySignature } from '../../src/delivery/signing';
 import { encryptString } from '../../src/security/crypto';
+import { getSigningSecrets } from '../../src/security/apiKeys';
 import { SCHEMA_VERSION } from '../../src/db/migrations';
 import type { GuardOptions } from '../../src/delivery/ssrf';
 
-const SECRET = 'whsec_integration';
+const SECRET = TEST_SIGNING_SECRET;
 const RETRY = { strategy: 'fixed', base_delay_seconds: 10, max_delay_seconds: 100, max_attempts: 3 };
 
 describe('http job type through the runner', () => {
   let db: Db;
   let rx: Receiver | undefined;
   let guard: GuardOptions = { allowedHosts: [], allowPrivate: true };
-  let secrets = [SECRET];
+  // Overrides for the project the next run() creates (the factory default has SECRET).
+  let projectOver: Record<string, unknown> = {};
   const workers: RelayWorker[] = [];
 
   const originalLegacy = getHandler('http_request')!; // the real registered default (config guard)
   beforeAll(async () => {
     db = await startTestDb();
     registerHandler('http_request', createLegacyHttpRequestHandler({ allowedHosts: [], allowPrivate: true }));
-    // Same wiring as production, with injected secrets and guard (no global db/config needed).
-    registerHandler('http', (ctx) => deliverHttp(ctx, { getSigningSecrets: async () => secrets, guard }));
+    // Same wiring as production: secrets come from the project document, the guard is injected.
+    registerHandler('http', (ctx) =>
+      deliverHttp(ctx, { getSigningSecrets: (projectId) => getSigningSecrets(db, projectId), guard })
+    );
   }, 120000);
   afterAll(async () => {
     registerHandler('http_request', originalLegacy);
@@ -38,7 +42,7 @@ describe('http job type through the runner', () => {
     await resetDb(db);
     await db.collection('meta').insertOne({ key: 'schema_version', value: SCHEMA_VERSION });
     guard = { allowedHosts: [], allowPrivate: true };
-    secrets = [SECRET];
+    projectOver = {};
   });
   afterEach(async () => {
     await rx?.close();
@@ -47,7 +51,7 @@ describe('http job type through the runner', () => {
   });
 
   async function run(type: string, payload: Record<string, any>, over: Record<string, unknown> = {}) {
-    const { queue, project } = await makeOrgProjectQueue(db);
+    const { queue, project } = await makeOrgProjectQueue(db, { project: projectOver });
     const w = new RelayWorker(db, {
       name: 't',
       concurrency: 5,
@@ -158,7 +162,7 @@ describe('http job type through the runner', () => {
 
   it('no signing secret -> dead_letter no_signing_secret', async () => {
     rx = await startReceiver();
-    secrets = [];
+    projectOver = { signing_secret: null };
     const { dlq } = await run('http', { url: `${rx.url}/h` });
     expect(dlq?.reason).toBe('no_signing_secret');
   });
@@ -196,7 +200,11 @@ describe('http job type through the runner', () => {
 
   it('rotation sends two signatures', async () => {
     rx = await startReceiver({ '/h': (_q, res) => res.end('ok') });
-    secrets = ['new_secret', 'old_secret'];
+    projectOver = {
+      signing_secret: encryptString('new_secret'),
+      signing_secret_prev: encryptString('old_secret'),
+      signing_secret_prev_expires_at: new Date(Date.now() + 3_600_000),
+    };
     await run('http', { url: `${rx.url}/h`, body: { a: 1 } });
     const r = rx.requests[0];
     const header = String(r.headers['relay-signature']);
@@ -204,6 +212,31 @@ describe('http job type through the runner', () => {
     expect(header.split(',')).toHaveLength(2);
     expect(verifySignature(header, 'new_secret', ts, r.body)).toBe(true);
     expect(verifySignature(header, 'old_secret', ts, r.body)).toBe(true);
+  });
+
+  it('an expired previous secret is not sent', async () => {
+    rx = await startReceiver({ '/h': (_q, res) => res.end('ok') });
+    projectOver = {
+      signing_secret: encryptString('new_secret'),
+      signing_secret_prev: encryptString('old_secret'),
+      signing_secret_prev_expires_at: new Date(Date.now() - 1000),
+    };
+    await run('http', { url: `${rx.url}/h`, body: { a: 1 } });
+    expect(String(rx.requests[0].headers['relay-signature']).split(',')).toHaveLength(1);
+  });
+
+  it('a project created through the factory delivers without extra seeding', async () => {
+    rx = await startReceiver({ '/h': (_q, res) => res.end('ok') });
+    const { job } = await run('http', { url: `${rx.url}/h` });
+    expect(job.status).toBe('completed');
+  });
+
+  it('an undecryptable stored secret dead-letters as invalid_signing_secret', async () => {
+    rx = await startReceiver();
+    projectOver = { signing_secret: 'v1:AAAA:AAAA:AAAA' };
+    const { dlq } = await run('http', { url: `${rx.url}/h` });
+    expect(dlq?.reason).toBe('invalid_signing_secret');
+    expect(rx.requests).toHaveLength(0);
   });
 
   it('legacy http_request keeps GET + retries 4xx', async () => {

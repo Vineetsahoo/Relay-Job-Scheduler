@@ -114,11 +114,12 @@ export function registerHandler(type: string, h: JobHandler): void {
 // The `http` job type, wired to the real signing secrets and the config-derived SSRF guard.
 // delivery/http is imported on first use to avoid a load-time cycle with delivery/ssrf.
 registerHandler('http', async (ctx) => {
-  const { deliverHttp, getProjectSigningSecrets } = await import('../delivery/http');
+  const { deliverHttp } = await import('../delivery/http');
+  const { getSigningSecrets } = await import('../security/apiKeys');
   const { config } = await import('../config');
   const { getDb } = await import('../db/client');
   return deliverHttp(ctx, {
-    getSigningSecrets: (projectId) => getProjectSigningSecrets(getDb(), projectId),
+    getSigningSecrets: (projectId) => getSigningSecrets(getDb(), projectId),
     guard: { allowedHosts: config.allowedHosts, allowPrivate: config.allowPrivateTargets },
   });
 });

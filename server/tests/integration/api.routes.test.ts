@@ -172,6 +172,41 @@ describe('api routes', () => {
     });
   });
 
+  describe('http jobs on the dashboard path (Task 5.2, Review Focus 3)', () => {
+    const url = 'https://hooks.example.com/relay';
+
+    it('encrypts headers, and measures the body in bytes for single and batch creates', async () => {
+      const { queue, auth } = await setup();
+      const make = (body: unknown, headers?: Record<string, string>) => ({
+        queue_id: queue.id,
+        type: 'http',
+        payload: { url, body, headers },
+      });
+      const ok = await request(app).post('/api/jobs').set(auth).send(make('a'.repeat(262142), { Authorization: 'Bearer dash-secret' }));
+      expect(ok.status).toBe(201);
+      const stored = (await db.collection('jobs').findOne({ id: ok.body.id }))!;
+      expect(stored.payload.headers).toBeUndefined();
+      expect(stored.payload.headers_enc).toMatch(/^v1:/);
+      expect(JSON.stringify(stored)).not.toContain('dash-secret');
+      expect(ok.body.payload.headers).toEqual({ Authorization: '••••' });
+
+      for (const body of ['a'.repeat(262143), 'é'.repeat(131073)]) {
+        const res = await request(app).post('/api/jobs').set(auth).send(make(body));
+        expect(res.status).toBe(413);
+        expect(res.body).toEqual({ error: 'payload.body exceeds 262144 bytes' });
+      }
+      const batch = await request(app)
+        .post('/api/jobs/batch')
+        .set(auth)
+        .send({ queue_id: queue.id, jobs: [{ type: 'noop' }, { type: 'http', payload: { url, body: 'é'.repeat(131073) } }] });
+      expect(batch.status).toBe(413);
+      expect(await db.collection('jobs').countDocuments()).toBe(1);
+
+      const invalid = await request(app).post('/api/jobs').set(auth).send({ queue_id: queue.id, type: 'http', payload: { url: 'file:///etc/passwd' } });
+      expect(invalid.status).toBe(400);
+    });
+  });
+
   describe('idempotent creation (B6, R8)', () => {
     it('single create is 201, and a repeat of the same key is 200 with the same job', async () => {
       const { queue, auth } = await setup();

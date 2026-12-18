@@ -1,13 +1,16 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { v4 as uuidv4 } from 'uuid';
 import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertQueueAccess } from './queues';
-import { buildJobDoc, resolveQueueDefaults, resolveJobTimeoutMs } from '../core/jobDoc';
-import { insertJob, insertJobs } from '../core/createJobs';
-import { nextTick, validateCron } from '../core/cron';
-import { cancelJob, CancelContentionError } from '../core/cancel';
+import { createJob, createJobBatch, cancelJobOrThrow, retrySchema } from '../core/jobRequest';
+import { buildScheduleDoc } from '../core/schedules';
+import {
+  toPublicJob,
+  toPublicExecution,
+  toPublicJobLog,
+  toPublicScheduledJob,
+} from '../security/publicShapes';
 import { getPageParams, paginatedResponse } from '../utils/pagination';
 
 const router = Router();
@@ -17,13 +20,6 @@ async function assertJobAccess(userId: string, jobId: string) {
   const job = await db.collection('jobs').findOne({ id: jobId });
   if (!job) throw new ApiError(403, 'No access to this job');
   await assertQueueAccess(userId, job.queue_id as string);
-}
-
-/** Resolves when a job should run based on run_at / delay_seconds fields. */
-function resolveRunAt(runAt?: string, delaySeconds?: number): Date {
-  if (runAt) return new Date(runAt);
-  if (delaySeconds) return new Date(Date.now() + delaySeconds * 1000);
-  return new Date();
 }
 
 const baseJobFields = {
@@ -50,25 +46,17 @@ router.post(
     const body = createJobSchema.parse(req.body);
     await assertQueueAccess(req.user!.id, body.queue_id);
 
-    const db = getDb();
-
-    const runAt = resolveRunAt(body.run_at, body.delay_seconds);
-    const defaults = await resolveQueueDefaults(db, body.queue_id);
-    const job = buildJobDoc({
-      queueId: body.queue_id,
+    const { job, deduplicated } = await createJob(getDb(), body.queue_id, {
       type: body.type,
       payload: body.payload,
       priority: body.priority,
       idempotencyKey: body.idempotency_key,
-      runAt,
-      retry: defaults.retry,
-      timeoutMs: resolveJobTimeoutMs(body.type, body.payload, body.timeout_seconds, defaults.queueDefaultTimeoutSec),
+      runAt: body.run_at,
+      delaySeconds: body.delay_seconds,
+      timeoutSeconds: body.timeout_seconds,
     });
-
-    const { job: result, deduplicated } = await insertJob(db, job);
-    const { _id, ...data } = result as any;
-    if (deduplicated) return res.status(200).json({ ...data, deduplicated: true });
-    res.status(201).json(data);
+    if (deduplicated) return res.status(200).json({ ...toPublicJob(job), deduplicated: true });
+    res.status(201).json(toPublicJob(job));
   })
 );
 
@@ -96,29 +84,17 @@ router.post(
     const body = batchJobSchema.parse(req.body);
     await assertQueueAccess(req.user!.id, body.queue_id);
 
-    const db = getDb();
-    const defaults = await resolveQueueDefaults(db, body.queue_id);
-    const batchId = uuidv4();
-    const now = new Date();
-    const jobs = body.jobs.map((j) =>
-      buildJobDoc({
-        queueId: body.queue_id,
+    const { batchId, results } = await createJobBatch(
+      getDb(),
+      body.queue_id,
+      body.jobs.map((j) => ({
         type: j.type,
         payload: j.payload,
         priority: j.priority,
         idempotencyKey: j.idempotency_key,
-        runAt: now,
-        retry: defaults.retry,
-        timeoutMs: resolveJobTimeoutMs(j.type, j.payload, undefined, defaults.queueDefaultTimeoutSec),
-        batchId,
-      })
+      }))
     );
-
-    const results = await insertJobs(db, jobs);
-    const rows = results.map(({ job, deduplicated }) => {
-      const { _id, ...j } = job as any;
-      return { ...j, deduplicated };
-    });
+    const rows = results.map(({ job, deduplicated }) => ({ ...toPublicJob(job), deduplicated }));
     // Nothing new was created when every row was a duplicate, so 200 rather than 201 (as for a single job).
     const status = results.every((r) => r.deduplicated) ? 200 : 201;
     res.status(status).json({ batch_id: batchId, count: rows.length, jobs: rows });
@@ -134,14 +110,7 @@ const recurringSchema = z.object({
   cron_expression: z.string().min(1),
   timezone: z.string().min(1).default('UTC'),
   priority: z.number().int().optional(),
-  retry: z
-    .object({
-      strategy: z.enum(['fixed', 'linear', 'exponential']),
-      base_delay_seconds: z.number().int().min(0),
-      max_delay_seconds: z.number().int().min(0),
-      max_attempts: z.number().int().min(1).max(100),
-    })
-    .optional(),
+  retry: retrySchema.optional(),
   job_type: z.string().min(1).max(100),
   payload: z.record(z.any()).default({}),
 });
@@ -152,30 +121,18 @@ router.post(
     const body = recurringSchema.parse(req.body);
     await assertQueueAccess(req.user!.id, body.queue_id);
 
-    const check = validateCron(body.cron_expression, body.timezone);
-    if (!check.ok) throw new ApiError(400, check.error);
-    const nextRun = nextTick(body.cron_expression, body.timezone, new Date());
-
-    const db = getDb();
-    const scheduledJob = {
-      id: uuidv4(),
-      queue_id: body.queue_id,
+    const scheduledJob = buildScheduleDoc({
+      queueId: body.queue_id,
       name: body.name,
-      cron_expression: body.cron_expression,
+      cron: body.cron_expression,
       timezone: body.timezone,
-      job_type: body.job_type,
+      type: body.job_type,
       payload: body.payload,
-      ...(body.priority !== undefined && { priority: body.priority }),
-      ...(body.retry && { retry: body.retry }),
-      is_active: true,
-      last_run_at: null,
-      next_run_at: nextRun,
-      created_at: new Date(),
-    };
-
-    await db.collection('scheduled_jobs').insertOne(scheduledJob);
-    const { _id, ...data } = scheduledJob as any;
-    res.status(201).json(data);
+      priority: body.priority,
+      retry: body.retry,
+    });
+    await getDb().collection('scheduled_jobs').insertOne(scheduledJob);
+    res.status(201).json(toPublicScheduledJob(scheduledJob));
   })
 );
 
@@ -194,7 +151,7 @@ router.get(
       .sort({ created_at: -1 })
       .toArray();
 
-    res.json({ data: results.map(({ _id, ...r }) => r) });
+    res.json({ data: results.map(toPublicScheduledJob) });
   })
 );
 
@@ -219,8 +176,7 @@ router.patch(
       );
 
     if (!result) throw new ApiError(404, 'Scheduled job not found');
-    const { _id, ...data } = result as any;
-    res.json(data);
+    res.json(toPublicScheduledJob(result));
   })
 );
 
@@ -246,7 +202,7 @@ router.get(
       db.collection('jobs').find(filter).sort({ created_at: -1 }).skip(skip).limit(limit).toArray(),
     ]);
 
-    res.json(paginatedResponse(docs.map(({ _id, ...d }) => d), total, { page, limit, offset: skip }));
+    res.json(paginatedResponse(docs.map(toPublicJob), total, { page, limit, offset: skip }));
   })
 );
 
@@ -265,11 +221,10 @@ router.get(
       db.collection('job_logs').find({ job_id: req.params.id }).sort({ created_at: 1 }).toArray(),
     ]);
 
-    const { _id, ...jobData } = job as any;
     res.json({
-      ...jobData,
-      executions: executions.map(({ _id: _e, ...e }) => e),
-      logs: logs.map(({ _id: _l, ...l }) => l),
+      ...toPublicJob(job),
+      executions: executions.map(toPublicExecution),
+      logs: logs.map(toPublicJobLog),
     });
   })
 );
@@ -308,8 +263,7 @@ router.post(
     // Remove the DLQ entry so the dead letter page stays clean after retry
     await db.collection('dead_letter_entries').deleteOne({ original_job_id: req.params.id });
 
-    const { _id, ...data } = result as any;
-    res.json(data);
+    res.json(toPublicJob(result));
   })
 );
 
@@ -319,22 +273,7 @@ router.post(
   asyncHandler(async (req, res) => {
     await assertJobAccess(req.user!.id, req.params.id);
 
-    const db = getDb();
-    let outcome: 'cancelled' | 'not_cancellable';
-    try {
-      outcome = await cancelJob(db, req.params.id);
-    } catch (err) {
-      if (err instanceof CancelContentionError) {
-        throw new ApiError(409, 'Job is changing state, retry');
-      }
-      throw err;
-    }
-    const result = await db.collection('jobs').findOne({ id: req.params.id });
-    if (outcome !== 'cancelled') {
-      throw new ApiError(409, `Job cannot be cancelled in status ${result?.status ?? 'unknown'}`);
-    }
-    const { _id, ...data } = result as any;
-    res.json(data);
+    res.json(toPublicJob(await cancelJobOrThrow(getDb(), req.params.id)));
   })
 );
 

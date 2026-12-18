@@ -78,6 +78,7 @@ describe('api security', () => {
         .set(bearer(owner.token))
         .send({ organization_id: org.id, name: 'Second' });
       expect(created.status).toBe(201);
+      const createdSecret: string = created.body.signing_secret;
       // Fields a later change might add to the document must not leak either.
       await db.collection('projects').updateOne(
         { id: project.id },
@@ -88,6 +89,7 @@ describe('api security', () => {
         key,
         rot1,
         rot2,
+        createdSecret,
         'LEGACY-PLAIN-KEY',
         'LEAK-ME',
         'LEAK-HASH',
@@ -119,18 +121,29 @@ describe('api security', () => {
       }
     });
 
-    it('project creation response is the allowlist and creates an encrypted signing secret', async () => {
+    it('project creation returns the first signing secret once; every read afterwards omits it', async () => {
       const { org, owner } = await setup();
       const res = await request(app).post('/api/projects').set(bearer(owner.token)).send({ organization_id: org.id, name: 'P2' });
       expect(res.status).toBe(201);
       expect(Object.keys(res.body).sort()).toEqual(
-        ['api_key_prefix', 'created_at', 'id', 'name', 'organization_id', 'signing_secret_set'].sort()
+        ['api_key_prefix', 'created_at', 'id', 'name', 'organization_id', 'signing_secret', 'signing_secret_set'].sort()
       );
       expect(res.body.api_key_prefix).toBeNull();
       expect(res.body.signing_secret_set).toBe(true);
+      expect(res.body.signing_secret).toMatch(/^whsec_/);
+      expect(res.headers['cache-control']).toBe('no-store');
+
+      // It is the real secret (what deliveries sign with), stored encrypted.
+      expect(await getSigningSecrets(db, res.body.id)).toEqual([res.body.signing_secret]);
       const doc = (await db.collection('projects').findOne({ id: res.body.id }))!;
       expect(doc.signing_secret).toMatch(/^v1:/);
-      expect(await getSigningSecrets(db, res.body.id)).toHaveLength(1);
+      expect(JSON.stringify(doc)).not.toContain(res.body.signing_secret);
+
+      for (const url of [`/api/projects/${res.body.id}`, `/api/projects?organization_id=${org.id}`, '/api/organizations']) {
+        const got = await request(app).get(url).set(bearer(owner.token));
+        expect(JSON.stringify(got.body)).not.toContain(res.body.signing_secret);
+        for (const k of allKeys(got.body)) expect(FORBIDDEN_KEYS.has(k)).toBe(false);
+      }
     });
   });
 

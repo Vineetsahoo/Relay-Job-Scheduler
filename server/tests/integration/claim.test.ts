@@ -53,6 +53,29 @@ describe('claimJob', () => {
     expect(reservation?.job_id).toBe(job.id);
   });
 
+  it('a queue paused after the slot was reserved yields null and claims nothing (Review Focus 5)', async () => {
+    const queue = await newQueue();
+    const job = await makeJob(db, queue.id, { status: 'queued', run_at: past() });
+    // The poll read the queue as unpaused and reserved a slot...
+    const reservation = (await reserveSlot(db, queue.id, 'w1'))!;
+    expect(reservation).toEqual(expect.any(String));
+    // ...then the queue is paused before the claim.
+    await db.collection('queues').updateOne({ id: queue.id }, { $set: { is_paused: true } });
+
+    expect(await claimJob(db, queue.id, 'w1', reservation)).toBeNull();
+    expect(await db.collection('jobs').findOne({ id: job.id })).toMatchObject({ status: 'queued', fence: 0, attempt_count: 0 });
+    expect(await db.collection('job_executions').countDocuments()).toBe(0);
+    // claimJob leaves the slot to the caller, so the count is unchanged until returnSlot...
+    expect((await db.collection('queues').findOne({ id: queue.id }))!.running_count).toBe(1);
+    // ...and returning it, as the runner does, brings it back to 0.
+    await returnSlot(db, queue.id, reservation);
+    expect((await db.collection('queues').findOne({ id: queue.id }))!.running_count).toBe(0);
+
+    // Resuming makes the job claimable again.
+    await db.collection('queues').updateOne({ id: queue.id }, { $set: { is_paused: false } });
+    expect((await claim(queue.id))?.id).toBe(job.id);
+  });
+
   it('does not claim a scheduled job whose run_at is in the future', async () => {
     const queue = await newQueue();
     await makeJob(db, queue.id, { status: 'scheduled', run_at: new Date(Date.now() + 3_600_000) });

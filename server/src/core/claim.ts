@@ -27,6 +27,12 @@ import { LEASE_GRACE_MS, DEFAULT_TIMEOUT_MS } from './constants';
  * up, so we close our own execution row as failed 'cancelled', return the slot
  * and return null instead of handing a dead job to a worker.
  *
+ * A paused queue is never claimed from. reserveSlot already filters on the live
+ * is_paused, but a pause can land between reserve and claim (and a worker's queue
+ * list may be stale), so claimJob re-reads the queue and returns null if it is
+ * paused now. A pause that lands after this check still lets that one claim through:
+ * it is an ordinary running job and finishes normally.
+ *
  * Reservation contract: whenever claimJob returns null OR throws, the caller
  * still owns the reservation and must call returnSlot(reservationId). That is
  * safe even if the reservation is already gone, because returnSlot only
@@ -41,6 +47,9 @@ export async function claimJob(
   deps: ClaimDeps = {}
 ): Promise<ClaimedJob | null> {
   const jobs = db.collection('jobs');
+  if (await db.collection('queues').findOne({ id: queueId, is_paused: true }, { projection: { _id: 1 } })) {
+    return null;
+  }
   const job = await jobs.findOneAndUpdate(
     {
       queue_id: queueId,

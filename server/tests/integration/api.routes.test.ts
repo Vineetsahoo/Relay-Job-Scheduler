@@ -131,6 +131,8 @@ describe('api routes', () => {
       await waitFor(async () => (await status(a)) === 'running' && (await status(b)) === 'running');
 
       await request(app).patch(`/api/queues/${queue.id}`).set(auth).send({ is_paused: true });
+      // Let any poll that listed the queue before the pause finish, so only the pause itself is under test.
+      await new Promise((r) => setTimeout(r, 200));
       const late = await create(50);
 
       // The running jobs finish normally and release their slots...

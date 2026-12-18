@@ -32,10 +32,22 @@ export type AppConfig = Pick<Config, 'dashboardOrigin' | 'trustProxy' | 'allowRe
 
 const AUTH_ATTEMPTS_PER_MINUTE = 10;
 
-/** 200 when Mongo answers a ping, 503 otherwise. The body never says why. */
+// A probe must answer before the orchestrator's own timeout. With Mongo unreachable the driver
+// would otherwise wait out its 30 s server selection, so every probe is bounded.
+export const PROBE_TIMEOUT_MS = 2000;
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('probe timed out')), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** 200 when Mongo answers a ping within PROBE_TIMEOUT_MS, 503 otherwise. The body never says why. */
 async function health(_req: Request, res: Response) {
   try {
-    await getDb().command({ ping: 1 });
+    await withTimeout(getDb().command({ ping: 1 }), PROBE_TIMEOUT_MS);
     res.json({ status: 'ok', time: new Date().toISOString() });
   } catch {
     res.status(503).json({ status: 'unavailable' });
@@ -46,8 +58,7 @@ async function health(_req: Request, res: Response) {
 async function ready(_req: Request, res: Response) {
   try {
     const db = getDb();
-    await db.command({ ping: 1 });
-    await assertSchemaVersion(db);
+    await withTimeout(db.command({ ping: 1 }).then(() => assertSchemaVersion(db)), PROBE_TIMEOUT_MS);
     res.json({ status: 'ready', schema_version: SCHEMA_VERSION });
   } catch {
     res.status(503).json({ status: 'not_ready' });

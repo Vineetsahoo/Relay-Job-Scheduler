@@ -11,7 +11,7 @@ import deadLetterRoutes from './routes/deadLetter';
 import dashboardRoutes from './routes/dashboard';
 import { requireAuth } from './middleware/auth';
 import { errorHandler } from './middleware/errors';
-import { createIpRateLimiter } from './middleware/ipRateLimit';
+import { createEmailRateLimiter, createIpRateLimiter } from './middleware/ipRateLimit';
 import { getDb } from './db/client';
 import { assertSchemaVersion, SCHEMA_VERSION } from './db/migrations';
 import { config, Config } from './config';
@@ -99,7 +99,12 @@ export function createApp(cfg: AppConfig = config): Express {
   const authRouter = createAuthRouter({
     allowRegistration: cfg.allowRegistration,
     // Separate buckets: failed logins must not use up registrations, and the reverse.
-    loginLimiter: createIpRateLimiter({ max: AUTH_ATTEMPTS_PER_MINUTE, windowMs: 60_000 }),
+    // Per IP, and per account so one email cannot be hammered from many addresses. (Cost: someone
+    // can burn an account's budget for a minute; the login stays available after the window.)
+    loginLimiter: [
+      createIpRateLimiter({ max: AUTH_ATTEMPTS_PER_MINUTE, windowMs: 60_000 }),
+      createEmailRateLimiter({ max: AUTH_ATTEMPTS_PER_MINUTE, windowMs: 60_000 }),
+    ],
     registerLimiter: createIpRateLimiter({ max: AUTH_ATTEMPTS_PER_MINUTE, windowMs: 60_000 }),
   });
   app.use('/api/auth', authRouter);

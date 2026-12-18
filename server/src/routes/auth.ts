@@ -21,7 +21,8 @@ const DUMMY_HASH = bcrypt.hashSync('relay-dummy-password', 10);
 
 export interface AuthRouterOptions {
   allowRegistration: Config['allowRegistration'];
-  loginLimiter: RequestHandler;
+  /** Run in order before the login handler (per IP, then per account). */
+  loginLimiter: RequestHandler[];
   registerLimiter: RequestHandler;
 }
 

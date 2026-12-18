@@ -14,6 +14,7 @@ import { errorHandler } from './middleware/errors';
 import { createEmailRateLimiter, createIpRateLimiter } from './middleware/ipRateLimit';
 import { getDb } from './db/client';
 import { assertSchemaVersion, SCHEMA_VERSION } from './db/migrations';
+import { createV1Router } from './api/v1';
 import { config, Config } from './config';
 
 /**
@@ -28,7 +29,8 @@ import { config, Config } from './config';
  * The 404 and error handlers close the stack.
  */
 
-export type AppConfig = Pick<Config, 'dashboardOrigin' | 'trustProxy' | 'allowRegistration'>;
+export type AppConfig = Pick<Config, 'dashboardOrigin' | 'trustProxy' | 'allowRegistration'> &
+  Partial<Pick<Config, 'v1RateLimitPerSec'>>;
 
 const AUTH_ATTEMPTS_PER_MINUTE = 10;
 
@@ -92,8 +94,9 @@ export function createApp(cfg: AppConfig = config): Express {
   app.get('/ready', ready);
 
   // TODO(Task 7.1): app.get('/metrics', metricsAuth, metricsHandler) goes here.
-  // TODO(Task 5.2): app.use('/v1', createV1Router()) goes here, before the /api stack, because
-  // /v1 has its own body limits (300 KB single job, 5 MB batch) and API-key auth, not cors/JWT.
+  // Before the /api stack: /v1 has its own body limits (300 KB single job, 5 MB batch) and
+  // API-key auth, not cors/JWT.
+  app.use('/v1', createV1Router(cfg.v1RateLimitPerSec ?? config.v1RateLimitPerSec));
 
   // Origin is matched exactly. With a plain string `cors` would send the configured origin back to
   // every caller; the function form sends no Access-Control-Allow-Origin at all to other origins.

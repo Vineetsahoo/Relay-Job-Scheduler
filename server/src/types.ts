@@ -101,11 +101,20 @@ export interface AuthedUser {
   email: string;
 }
 
-// Extends Express's Request with the authenticated user, set by auth middleware.
+/** The project an API key belongs to, set by requireApiKey on /v1 requests. */
+export interface AuthedProject {
+  id: string;
+  organization_id: string;
+}
+
+// Extends Express's Request with the authenticated user (dashboard) or project (/v1), set by auth middleware.
 declare global {
   namespace Express {
     interface Request {
       user?: AuthedUser;
+      project?: AuthedProject;
+      /** sha256 hex of the presented API key: the rate-limit bucket, never the key itself. */
+      apiKeyHash?: string;
     }
   }
 }

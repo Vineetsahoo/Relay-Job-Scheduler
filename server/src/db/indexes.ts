@@ -71,6 +71,8 @@ export const INDEX_SPECS: IndexSpec[] = [
   { collection: 'queue_slot_reservations', key: { worker_id: 1, reserved_at: 1 } },
 
   { collection: 'rate_windows', key: { expires_at: 1 }, options: { expireAfterSeconds: 0 } },
+  // One counter per API key per second; uniqueness makes concurrent upserts converge on one document.
+  { collection: 'rate_windows', key: { key_hash: 1, window: 1 }, options: { unique: true } },
   { collection: 'meta', key: { key: 1 }, options: { unique: true } },
 ];
 

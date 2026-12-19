@@ -12,7 +12,14 @@ interface IndexSpec {
 // $ne is rejected by MongoDB (B12), so string-ness is expressed with $type.
 const STRING_KEY = (field: string): Document => ({ [field]: { $type: 'string' } });
 
+// Every route and worker write looks documents up by their string `id`; without an index each of
+// those is a collection scan. These are deliberately NOT unique: ids are app-generated uuid v4s,
+// but v1 never enforced it, and a unique build over imported or hand-edited legacy data would fail
+// and abort the migration half way. A plain index gives the same lookup speed.
+const ID_INDEXED = ['jobs', 'queues', 'projects', 'organizations', 'scheduled_jobs'];
+
 export const INDEX_SPECS: IndexSpec[] = [
+  ...ID_INDEXED.map((collection): IndexSpec => ({ collection, key: { id: 1 } })),
   { collection: 'users', key: { email: 1 }, options: { unique: true } },
   { collection: 'organizations', key: { created_by: 1 } },
   { collection: 'organization_members', key: { organization_id: 1, user_id: 1 }, options: { unique: true } },

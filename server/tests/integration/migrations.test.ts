@@ -24,7 +24,15 @@ describe('indexes and migrations', () => {
   }, 60000);
 
   const indexByKey = async (collection: string, key: Record<string, number>) => {
-    const all = await db.collection(collection).listIndexes().toArray();
+    // A collection that does not exist yet has no indexes (listIndexes throws NamespaceNotFound, code 26).
+    const all = await db
+      .collection(collection)
+      .listIndexes()
+      .toArray()
+      .catch((err: { code?: number; codeName?: string }) => {
+        if (err?.code === 26 || err?.codeName === 'NamespaceNotFound') return [];
+        throw err;
+      });
     return all.find((ix) => JSON.stringify(ix.key) === JSON.stringify(key));
   };
   const idempotencyKey = { queue_id: 1, idempotency_key: 1 };

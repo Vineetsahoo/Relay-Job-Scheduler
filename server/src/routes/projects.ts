@@ -6,6 +6,7 @@ import { asyncHandler, ApiError } from '../middleware/errors';
 import { ADMIN_ROLES, OrgRole, assertOrgRole } from '../security/roles';
 import { generateApiKey, newEncryptedSigningSecret, SIGNING_SECRET_OVERLAP_MS } from '../security/apiKeys';
 import { toPublicOrganization, toPublicProject } from '../security/publicShapes';
+import { requiredQueryString } from '../utils/query';
 
 const router = Router();
 
@@ -78,20 +79,23 @@ router.post(
     await assertOrgMember(req.user!.id, body.organization_id);
 
     const db = getDb();
+    const { secret, encrypted } = newEncryptedSigningSecret();
     const project = {
       id: uuidv4(),
       organization_id: body.organization_id,
       name: body.name,
-      // No API key until an admin creates one. The first signing secret exists from the start;
-      // it is revealed only by a rotation (which returns it once).
+      // No API key until an admin creates one. The first signing secret exists from the start and
+      // is returned once in the creation response.
       api_key_hash: null,
       api_key_prefix: null,
-      signing_secret: newEncryptedSigningSecret().encrypted,
+      signing_secret: encrypted,
       created_at: new Date(),
     };
 
     await db.collection('projects').insertOne(project);
-    res.status(201).json(toPublicProject(project));
+    // The only response that ever carries the plaintext, like the API key: shown once, so the
+    // receiver can be configured. Every GET and list uses toPublicProject alone.
+    res.status(201).json({ ...toPublicProject(project), signing_secret: secret });
   })
 );
 
@@ -99,8 +103,7 @@ router.post(
 router.get(
   '/projects',
   asyncHandler(async (req, res) => {
-    const organizationId = req.query.organization_id as string | undefined;
-    if (!organizationId) throw new ApiError(400, 'organization_id query param is required');
+    const organizationId = requiredQueryString(req, 'organization_id');
     await assertOrgMember(req.user!.id, organizationId);
 
     const db = getDb();

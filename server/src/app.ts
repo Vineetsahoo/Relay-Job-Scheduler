@@ -11,9 +11,10 @@ import deadLetterRoutes from './routes/deadLetter';
 import dashboardRoutes from './routes/dashboard';
 import { requireAuth } from './middleware/auth';
 import { errorHandler } from './middleware/errors';
-import { createIpRateLimiter } from './middleware/ipRateLimit';
+import { createEmailRateLimiter, createIpRateLimiter } from './middleware/ipRateLimit';
 import { getDb } from './db/client';
 import { assertSchemaVersion, SCHEMA_VERSION } from './db/migrations';
+import { createV1Router } from './api/v1';
 import { config, Config } from './config';
 
 /**
@@ -28,14 +29,30 @@ import { config, Config } from './config';
  * The 404 and error handlers close the stack.
  */
 
-export type AppConfig = Pick<Config, 'dashboardOrigin' | 'trustProxy' | 'allowRegistration'>;
+export type AppConfig = Pick<Config, 'dashboardOrigin' | 'trustProxy' | 'allowRegistration'> &
+  Partial<Pick<Config, 'v1RateLimitPerSec'>> & {
+    /** Test seam: fixes the clock of the /v1 rate limit (ms). */
+    v1Now?: () => number;
+  };
 
 const AUTH_ATTEMPTS_PER_MINUTE = 10;
 
-/** 200 when Mongo answers a ping, 503 otherwise. The body never says why. */
+// A probe must answer before the orchestrator's own timeout. With Mongo unreachable the driver
+// would otherwise wait out its 30 s server selection, so every probe is bounded.
+export const PROBE_TIMEOUT_MS = 2000;
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('probe timed out')), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** 200 when Mongo answers a ping within PROBE_TIMEOUT_MS, 503 otherwise. The body never says why. */
 async function health(_req: Request, res: Response) {
   try {
-    await getDb().command({ ping: 1 });
+    await withTimeout(getDb().command({ ping: 1 }), PROBE_TIMEOUT_MS);
     res.json({ status: 'ok', time: new Date().toISOString() });
   } catch {
     res.status(503).json({ status: 'unavailable' });
@@ -46,8 +63,7 @@ async function health(_req: Request, res: Response) {
 async function ready(_req: Request, res: Response) {
   try {
     const db = getDb();
-    await db.command({ ping: 1 });
-    await assertSchemaVersion(db);
+    await withTimeout(db.command({ ping: 1 }).then(() => assertSchemaVersion(db)), PROBE_TIMEOUT_MS);
     res.json({ status: 'ready', schema_version: SCHEMA_VERSION });
   } catch {
     res.status(503).json({ status: 'not_ready' });
@@ -59,6 +75,9 @@ export function createApp(cfg: AppConfig = config): Express {
   // Off unless TRUST_PROXY says so: otherwise a client could send its own X-Forwarded-For
   // and choose which rate-limit bucket it lands in.
   app.set('trust proxy', cfg.trustProxy);
+  // "simple" (node querystring) never builds nested objects, so `?id[$ne]=x` cannot become a Mongo
+  // operator; utils/query.ts is the second layer.
+  app.set('query parser', 'simple');
   app.use(helmet());
 
   // Simple structured request logging
@@ -81,8 +100,9 @@ export function createApp(cfg: AppConfig = config): Express {
   app.get('/ready', ready);
 
   // TODO(Task 7.1): app.get('/metrics', metricsAuth, metricsHandler) goes here.
-  // TODO(Task 5.2): app.use('/v1', createV1Router()) goes here, before the /api stack, because
-  // /v1 has its own body limits (300 KB single job, 5 MB batch) and API-key auth, not cors/JWT.
+  // Before the /api stack: /v1 has its own body limits (300 KB single job, 5 MB batch) and
+  // API-key auth, not cors/JWT.
+  app.use('/v1', createV1Router(cfg.v1RateLimitPerSec ?? config.v1RateLimitPerSec, { now: cfg.v1Now }));
 
   // Origin is matched exactly. With a plain string `cors` would send the configured origin back to
   // every caller; the function form sends no Access-Control-Allow-Origin at all to other origins.
@@ -99,7 +119,12 @@ export function createApp(cfg: AppConfig = config): Express {
   const authRouter = createAuthRouter({
     allowRegistration: cfg.allowRegistration,
     // Separate buckets: failed logins must not use up registrations, and the reverse.
-    loginLimiter: createIpRateLimiter({ max: AUTH_ATTEMPTS_PER_MINUTE, windowMs: 60_000 }),
+    // Per IP, and per account so one email cannot be hammered from many addresses. (Cost: someone
+    // can burn an account's budget for a minute; the login stays available after the window.)
+    loginLimiter: [
+      createIpRateLimiter({ max: AUTH_ATTEMPTS_PER_MINUTE, windowMs: 60_000 }),
+      createEmailRateLimiter({ max: AUTH_ATTEMPTS_PER_MINUTE, windowMs: 60_000 }),
+    ],
     registerLimiter: createIpRateLimiter({ max: AUTH_ATTEMPTS_PER_MINUTE, windowMs: 60_000 }),
   });
   app.use('/api/auth', authRouter);

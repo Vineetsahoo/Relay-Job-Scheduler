@@ -2,6 +2,8 @@ import { Router } from 'express';
 import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertQueueAccess } from './queues';
+import { toPublicDeadLetterEntry } from '../security/publicShapes';
+import { requiredQueryString } from '../utils/query';
 
 const router = Router();
 
@@ -9,8 +11,7 @@ const router = Router();
 router.get(
   '/',
   asyncHandler(async (req, res) => {
-    const queueId = req.query.queue_id as string;
-    if (!queueId) throw new ApiError(400, 'queue_id query param is required');
+    const queueId = requiredQueryString(req, 'queue_id');
     await assertQueueAccess(req.user!.id, queueId);
 
     const db = getDb();
@@ -27,8 +28,7 @@ router.get(
         const job = await db
           .collection('jobs')
           .findOne({ id: entry.original_job_id }, { projection: { status: 1 } });
-        const { _id, ...e } = entry as any;
-        return { ...e, current_job_status: job?.status ?? 'unknown' };
+        return { ...toPublicDeadLetterEntry(entry), current_job_status: job?.status ?? 'unknown' };
       })
     );
 
@@ -54,8 +54,7 @@ router.delete(
 router.delete(
   '/',
   asyncHandler(async (req, res) => {
-    const queueId = req.query.queue_id as string;
-    if (!queueId) throw new ApiError(400, 'queue_id query param is required');
+    const queueId = requiredQueryString(req, 'queue_id');
     await assertQueueAccess(req.user!.id, queueId);
 
     const db = getDb();

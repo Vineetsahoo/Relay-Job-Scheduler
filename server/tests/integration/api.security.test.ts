@@ -1,14 +1,17 @@
 import request from 'supertest';
 import { Db } from 'mongodb';
 import { startTestDb, resetDb, stopTestDb, testDbConnection } from '../helpers/db';
-import { makeOrgProjectQueue } from '../helpers/factories';
+import { makeOrgProjectQueue, TEST_SIGNING_SECRET } from '../helpers/factories';
 import { addMember, bearer, forgeToken } from '../helpers/api';
 import { createApp, AppConfig } from '../../src/app';
 import { connectDb, closeDb } from '../../src/db/client';
 import { SCHEMA_VERSION } from '../../src/db/migrations';
 import { ensureIndexes } from '../../src/db/indexes';
-import { hashApiKey, getSigningSecrets } from '../../src/security/apiKeys';
+import { hashApiKey, getSigningSecrets, generateApiKey } from '../../src/security/apiKeys';
 import projectRoutes from '../../src/routes/projects';
+import jobRoutes from '../../src/routes/jobs';
+import deadLetterRoutes from '../../src/routes/deadLetter';
+import queueRoutes from '../../src/routes/queues';
 
 const cfg = (over: Partial<AppConfig> = {}): AppConfig => ({
   dashboardOrigin: 'http://localhost:5173',
@@ -78,6 +81,7 @@ describe('api security', () => {
         .set(bearer(owner.token))
         .send({ organization_id: org.id, name: 'Second' });
       expect(created.status).toBe(201);
+      const createdSecret: string = created.body.signing_secret;
       // Fields a later change might add to the document must not leak either.
       await db.collection('projects').updateOne(
         { id: project.id },
@@ -88,6 +92,7 @@ describe('api security', () => {
         key,
         rot1,
         rot2,
+        createdSecret,
         'LEGACY-PLAIN-KEY',
         'LEAK-ME',
         'LEAK-HASH',
@@ -119,18 +124,178 @@ describe('api security', () => {
       }
     });
 
-    it('project creation response is the allowlist and creates an encrypted signing secret', async () => {
+    it('no job-bearing response (/api or /v1) contains headers_enc, signing_secret, a ciphertext or a plaintext header value', async () => {
+      const { project, queue, owner } = await setup();
+      const key = generateApiKey();
+      await db.collection('projects').updateOne({ id: project.id }, { $set: { api_key_hash: key.hash, api_key_prefix: key.prefix } });
+      const v1 = { Authorization: `Bearer ${key.key}` };
+      const AUTH = 'Bearer PLAIN-AUTH-VALUE-123';
+      const COOKIE = 'session=PLAIN-COOKIE-456';
+      const httpPayload = { url: 'https://hooks.example.com/x', headers: { Authorization: AUTH, Cookie: COOKIE, 'X-Plain': 'visible' } };
+      const dash = bearer(owner.token);
+      const ids: string[] = [];
+
+      // Every way a job gets created, through both APIs.
+      const single = await request(app).post('/api/jobs').set(dash).send({ queue_id: queue.id, type: 'http', payload: httpPayload });
+      expect(single.status).toBe(201);
+      ids.push(single.body.id);
+      const batch = await request(app)
+        .post('/api/jobs/batch')
+        .set(dash)
+        .send({ queue_id: queue.id, jobs: [{ type: 'http', payload: httpPayload }, { type: 'noop' }] });
+      expect(batch.status).toBe(201);
+      ids.push(batch.body.jobs[0].id);
+      const viaV1 = await request(app).post(`/v1/queues/${queue.name}/jobs`).set(v1).send({ type: 'http', payload: httpPayload });
+      expect(viaV1.status).toBe(201);
+      ids.push(viaV1.body.id);
+      const v1Batch = await request(app).post(`/v1/queues/${queue.name}/jobs/batch`).set(v1).send({ jobs: [{ type: 'http', payload: httpPayload }] });
+      expect(v1Batch.status).toBe(201);
+      ids.push(v1Batch.body.jobs[0].id);
+      const recurring = await request(app)
+        .post('/api/jobs/recurring')
+        .set(dash)
+        .send({ queue_id: queue.id, name: 'r', cron_expression: '0 3 * * *', job_type: 'http', payload: httpPayload });
+      expect(recurring.status).toBe(201);
+      const v1Schedule = await request(app)
+        .post('/v1/schedules')
+        .set(v1)
+        .send({ queue: queue.name, name: 's', cron: '0 4 * * *', type: 'http', payload: httpPayload });
+      expect(v1Schedule.status).toBe(201);
+
+      // A dead-letter entry (it keeps the encrypted payload as stored), executions and logs. Extra
+      // fields a later change might add must not leak either.
+      const stored = (await db.collection('jobs').findOne({ id: single.body.id }))!;
+      await db.collection('dead_letter_entries').insertOne({
+        id: 'dl-1',
+        original_job_id: single.body.id,
+        queue_id: queue.id,
+        type: 'http',
+        payload: stored.payload,
+        attempt_count: 3,
+        last_error: 'boom',
+        reason: 'max_attempts',
+        moved_at: new Date(),
+        future_secret_field: 'LEAK-ME',
+      });
+      await db.collection('job_executions').insertOne({
+        id: 'ex-1',
+        job_id: single.body.id,
+        worker_id: 'w1',
+        attempt_number: 1,
+        status: 'failed',
+        started_at: new Date(),
+        finished_at: new Date(),
+        duration_ms: 5,
+        error: 'x',
+        future_secret_field: 'LEAK-ME',
+        payload: stored.payload,
+      });
+      await db.collection('job_logs').insertOne({
+        id: 'lg-1',
+        job_id: single.body.id,
+        level: 'info',
+        message: 'm',
+        created_at: new Date(),
+        future_secret_field: 'LEAK-ME',
+      });
+
+      const projectDoc = (await db.collection('projects').findOne({ id: project.id }))!;
+      const forbidden = [
+        'headers_enc',
+        'signing_secret',
+        AUTH,
+        'PLAIN-AUTH-VALUE-123',
+        COOKIE,
+        'PLAIN-COOKIE-456',
+        'LEAK-ME',
+        TEST_SIGNING_SECRET,
+        stored.payload.headers_enc,
+        projectDoc.signing_secret,
+        key.key,
+        key.hash,
+      ];
+      const ciphertext = /v1:[A-Za-z0-9+/]+={0,2}:[A-Za-z0-9+/]+={0,2}:[A-Za-z0-9+/]+={0,2}/;
+      const scan = (label: string, body: unknown) => {
+        const text = JSON.stringify(body);
+        for (const f of forbidden) expect({ label, leaked: text.includes(f) ? f : null }).toEqual({ label, leaked: null });
+        expect({ label, ciphertext: ciphertext.test(text) }).toEqual({ label, ciphertext: false });
+      };
+
+      // Every GET route of the job, dead-letter and queue routers. If someone adds one, this
+      // fails until it is covered below.
+      const getPaths = (r: any) =>
+        r.stack
+          .filter((l: any) => l.route?.methods.get)
+          .map((l: any) => l.route.path)
+          .sort();
+      expect(getPaths(jobRoutes)).toEqual(['/', '/:id', '/recurring']);
+      expect(getPaths(deadLetterRoutes)).toEqual(['/']);
+      expect(getPaths(queueRoutes)).toEqual(['/', '/:id']);
+
+      for (const body of [single.body, batch.body, viaV1.body, v1Batch.body, recurring.body, v1Schedule.body]) scan('create', body);
+      expect(single.body.payload.headers).toEqual({ Authorization: '••••', Cookie: '••••', 'X-Plain': 'visible' });
+
+      const reads: [string, Record<string, string>][] = [
+        [`/api/jobs?queue_id=${queue.id}`, dash],
+        [`/api/jobs/${single.body.id}`, dash],
+        [`/api/jobs/recurring?queue_id=${queue.id}`, dash],
+        [`/api/dead-letter?queue_id=${queue.id}`, dash],
+        [`/api/queues?project_id=${project.id}`, dash],
+        [`/api/queues/${queue.id}`, dash],
+        [`/v1/jobs/${single.body.id}`, v1],
+        ['/v1/schedules', v1],
+        ...ids.map((id): [string, Record<string, string>] => [`/api/jobs/${id}`, dash]),
+        ...ids.map((id): [string, Record<string, string>] => [`/v1/jobs/${id}`, v1]),
+      ];
+      for (const [url, auth] of reads) {
+        const res = await request(app).get(url).set(auth);
+        expect({ url, status: res.status }).toEqual({ url, status: 200 });
+        scan(url, res.body);
+      }
+      // The detail view carries the executions and logs, through their allowlists.
+      const detail = (await request(app).get(`/api/jobs/${single.body.id}`).set(dash)).body;
+      expect(detail.executions).toHaveLength(1);
+      expect(detail.executions[0]).not.toHaveProperty('payload');
+      expect(detail.logs).toHaveLength(1);
+      expect(detail.payload.headers).toEqual({ Authorization: '••••', Cookie: '••••', 'X-Plain': 'visible' });
+      const dead = (await request(app).get(`/api/dead-letter?queue_id=${queue.id}`).set(dash)).body.data;
+      expect(dead[0].payload.headers).toEqual({ Authorization: '••••', Cookie: '••••', 'X-Plain': 'visible' });
+
+      // Mutating routes that return a job: cancel, retry.
+      const cancel = await request(app).post(`/api/jobs/${ids[1]}/cancel`).set(dash);
+      expect(cancel.status).toBe(200);
+      scan('cancel', cancel.body);
+      const retry = await request(app).post(`/api/jobs/${ids[1]}/retry`).set(dash);
+      expect(retry.status).toBe(200);
+      scan('retry', retry.body);
+      const v1Cancel = await request(app).post(`/v1/jobs/${ids[2]}/cancel`).set(v1);
+      expect(v1Cancel.status).toBe(200);
+      scan('v1 cancel', v1Cancel.body);
+    });
+
+    it('project creation returns the first signing secret once; every read afterwards omits it', async () => {
       const { org, owner } = await setup();
       const res = await request(app).post('/api/projects').set(bearer(owner.token)).send({ organization_id: org.id, name: 'P2' });
       expect(res.status).toBe(201);
       expect(Object.keys(res.body).sort()).toEqual(
-        ['api_key_prefix', 'created_at', 'id', 'name', 'organization_id', 'signing_secret_set'].sort()
+        ['api_key_prefix', 'created_at', 'id', 'name', 'organization_id', 'signing_secret', 'signing_secret_set'].sort()
       );
       expect(res.body.api_key_prefix).toBeNull();
       expect(res.body.signing_secret_set).toBe(true);
+      expect(res.body.signing_secret).toMatch(/^whsec_/);
+      expect(res.headers['cache-control']).toBe('no-store');
+
+      // It is the real secret (what deliveries sign with), stored encrypted.
+      expect(await getSigningSecrets(db, res.body.id)).toEqual([res.body.signing_secret]);
       const doc = (await db.collection('projects').findOne({ id: res.body.id }))!;
       expect(doc.signing_secret).toMatch(/^v1:/);
-      expect(await getSigningSecrets(db, res.body.id)).toHaveLength(1);
+      expect(JSON.stringify(doc)).not.toContain(res.body.signing_secret);
+
+      for (const url of [`/api/projects/${res.body.id}`, `/api/projects?organization_id=${org.id}`, '/api/organizations']) {
+        const got = await request(app).get(url).set(bearer(owner.token));
+        expect(JSON.stringify(got.body)).not.toContain(res.body.signing_secret);
+        for (const k of allKeys(got.body)) expect(FORBIDDEN_KEYS.has(k)).toBe(false);
+      }
     });
   });
 

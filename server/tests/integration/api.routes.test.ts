@@ -131,6 +131,8 @@ describe('api routes', () => {
       await waitFor(async () => (await status(a)) === 'running' && (await status(b)) === 'running');
 
       await request(app).patch(`/api/queues/${queue.id}`).set(auth).send({ is_paused: true });
+      // Let any poll that listed the queue before the pause finish, so only the pause itself is under test.
+      await new Promise((r) => setTimeout(r, 200));
       const late = await create(50);
 
       // The running jobs finish normally and release their slots...
@@ -167,6 +169,60 @@ describe('api routes', () => {
         .set(auth)
         .send({ queue_id: queue.id, type: 'log_message', payload: { message: 'x'.repeat(900_000) } });
       expect(res.status).toBe(201);
+    });
+  });
+
+  describe('start time and retry bounds (Task 5.2)', () => {
+    it('run_at with delay_seconds is 400, delay_seconds is capped at a year, retry delays at 30 days', async () => {
+      const { queue, auth } = await setup();
+      const send = (b: object) => request(app).post('/api/jobs').set(auth).send({ queue_id: queue.id, type: 'noop', ...b });
+      const runAt = new Date(Date.now() + 60_000).toISOString();
+      expect((await send({ run_at: runAt, delay_seconds: 5 })).status).toBe(400);
+      expect((await send({ delay_seconds: 365 * 24 * 3600 })).status).toBe(201);
+      expect((await send({ delay_seconds: 365 * 24 * 3600 + 1 })).status).toBe(400);
+      const recurring = (retry: object) =>
+        request(app)
+          .post('/api/jobs/recurring')
+          .set(auth)
+          .send({ queue_id: queue.id, name: 'n', cron_expression: '* * * * *', job_type: 'noop', retry });
+      const retry = { strategy: 'fixed', base_delay_seconds: 1, max_delay_seconds: 30 * 24 * 3600, max_attempts: 3 };
+      expect((await recurring(retry)).status).toBe(201);
+      expect((await recurring({ ...retry, max_delay_seconds: 30 * 24 * 3600 + 1 })).status).toBe(400);
+    });
+  });
+
+  describe('http jobs on the dashboard path (Task 5.2, Review Focus 3)', () => {
+    const url = 'https://hooks.example.com/relay';
+
+    it('encrypts headers, and measures the body in bytes for single and batch creates', async () => {
+      const { queue, auth } = await setup();
+      const make = (body: unknown, headers?: Record<string, string>) => ({
+        queue_id: queue.id,
+        type: 'http',
+        payload: { url, body, headers },
+      });
+      const ok = await request(app).post('/api/jobs').set(auth).send(make('a'.repeat(262142), { Authorization: 'Bearer dash-secret' }));
+      expect(ok.status).toBe(201);
+      const stored = (await db.collection('jobs').findOne({ id: ok.body.id }))!;
+      expect(stored.payload.headers).toBeUndefined();
+      expect(stored.payload.headers_enc).toMatch(/^v1:/);
+      expect(JSON.stringify(stored)).not.toContain('dash-secret');
+      expect(ok.body.payload.headers).toEqual({ Authorization: '••••' });
+
+      for (const body of ['a'.repeat(262143), 'é'.repeat(131073)]) {
+        const res = await request(app).post('/api/jobs').set(auth).send(make(body));
+        expect(res.status).toBe(413);
+        expect(res.body).toEqual({ error: 'payload.body exceeds 262144 bytes' });
+      }
+      const batch = await request(app)
+        .post('/api/jobs/batch')
+        .set(auth)
+        .send({ queue_id: queue.id, jobs: [{ type: 'noop' }, { type: 'http', payload: { url, body: 'é'.repeat(131073) } }] });
+      expect(batch.status).toBe(413);
+      expect(await db.collection('jobs').countDocuments()).toBe(1);
+
+      const invalid = await request(app).post('/api/jobs').set(auth).send({ queue_id: queue.id, type: 'http', payload: { url: 'file:///etc/passwd' } });
+      expect(invalid.status).toBe(400);
     });
   });
 

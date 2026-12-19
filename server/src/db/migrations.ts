@@ -4,7 +4,13 @@ import { dropIndexIfExists, ensureIndexes } from './indexes';
 import { encryptString } from '../security/crypto';
 import { generateSigningSecret } from '../security/apiKeys';
 
-export const SCHEMA_VERSION = 2;
+/**
+ * v2: leases, fences, slots, signing secrets. v3: the indexes the /v1 API relies on (the unique
+ * rate_windows {key_hash, window} counter and the `id` lookups). The v2 to v3 step is
+ * ensureIndexes, which runMigrations always runs, so a database stamped v2 is refused by
+ * assertSchemaVersion (and /ready) until `npm run migrate` has built them.
+ */
+export const SCHEMA_VERSION = 3;
 
 export interface MigrationReport {
   duplicatesCleared: number;
@@ -36,7 +42,8 @@ export async function assertSchemaVersion(db: Db): Promise<void> {
   const version = typeof doc?.value === 'number' ? doc.value : 1;
   if (version < SCHEMA_VERSION) {
     throw new Error(
-      `Database schema is v${version}; run "npm run migrate" (requires all v1 workers stopped)`
+      `Database schema is v${version} but this build needs v${SCHEMA_VERSION}; run "npm run migrate" first ` +
+        '(stop all workers from older builds before migrating)'
     );
   }
 }
@@ -198,7 +205,7 @@ async function backfillSigningSecrets(db: Db, key: Buffer): Promise<number> {
 }
 
 /**
- * Upgrades a v1 database to schema v2. Idempotent. All v1 workers must be
+ * Upgrades a database to the current schema (v1 to v2 data steps, v2 to v3 indexes). Idempotent. All v1 workers must be
  * stopped first (R2). No multi-document transactions are used: every step is
  * safe to repeat.
  */

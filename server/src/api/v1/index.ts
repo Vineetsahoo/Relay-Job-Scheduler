@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { requireApiKey } from '../../middleware/apiKeyAuth';
-import { rateLimitPerKey } from '../../middleware/rateLimit';
+import { rateLimitPerKey, RateLimitOptions } from '../../middleware/rateLimit';
 import { createJobsRouter } from './jobs';
 import { createSchedulesRouter } from './schedules';
 
@@ -14,9 +14,9 @@ import { createSchedulesRouter } from './schedules';
  * the app's errorHandler so every failure has the same `{ error }` shape. CORS is not enabled:
  * /v1 is for servers, not browsers.
  */
-export function createV1Router(limitPerSec: number): Router {
+export function createV1Router(limitPerSec: number, rateOpts: RateLimitOptions = {}): Router {
   const router = Router();
-  router.use(requireApiKey, rateLimitPerKey(limitPerSec));
+  router.use(requireApiKey, rateLimitPerKey(limitPerSec, rateOpts));
   router.use((_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
     next();

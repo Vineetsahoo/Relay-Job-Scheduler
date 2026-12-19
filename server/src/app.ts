@@ -30,7 +30,10 @@ import { config, Config } from './config';
  */
 
 export type AppConfig = Pick<Config, 'dashboardOrigin' | 'trustProxy' | 'allowRegistration'> &
-  Partial<Pick<Config, 'v1RateLimitPerSec'>>;
+  Partial<Pick<Config, 'v1RateLimitPerSec'>> & {
+    /** Test seam: fixes the clock of the /v1 rate limit (ms). */
+    v1Now?: () => number;
+  };
 
 const AUTH_ATTEMPTS_PER_MINUTE = 10;
 
@@ -99,7 +102,7 @@ export function createApp(cfg: AppConfig = config): Express {
   // TODO(Task 7.1): app.get('/metrics', metricsAuth, metricsHandler) goes here.
   // Before the /api stack: /v1 has its own body limits (300 KB single job, 5 MB batch) and
   // API-key auth, not cors/JWT.
-  app.use('/v1', createV1Router(cfg.v1RateLimitPerSec ?? config.v1RateLimitPerSec));
+  app.use('/v1', createV1Router(cfg.v1RateLimitPerSec ?? config.v1RateLimitPerSec, { now: cfg.v1Now }));
 
   // Origin is matched exactly. With a plain string `cors` would send the configured origin back to
   // every caller; the function form sends no Access-Control-Allow-Origin at all to other origins.

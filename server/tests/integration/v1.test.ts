@@ -450,17 +450,16 @@ describe('/v1 public API', () => {
   });
 
   describe('rate limit', () => {
+    // A fixed clock an hour ahead: windows are exact, and the TTL index cannot remove them mid-test.
+    const T0 = Math.floor((Date.now() + 3_600_000) / 1000) * 1000 + 500;
+
     it('the 51st request in one second is 429 with Retry-After: 1', async () => {
-      const a = createApp(cfg({ v1RateLimitPerSec: 50 }));
+      const a = createApp(cfg({ v1RateLimitPerSec: 50, v1Now: () => T0 }));
       const { queue, auth } = await setup();
       const other = await setup();
-      // Start just after a second boundary so the 51 requests share one window.
-      const wait = 1000 - (Date.now() % 1000);
-      await new Promise((r) => setTimeout(r, wait + 20));
       const url = `/v1/queues/${queue.name}/jobs`;
       const results = await Promise.all(Array.from({ length: 51 }, () => post(a, url, auth).send({ type: 'noop' })));
-      const statuses = results.map((r) => r.status);
-      expect(statuses.filter((s) => s === 201)).toHaveLength(50);
+      expect(results.filter((r) => r.status === 201)).toHaveLength(50);
       const limited = results.filter((r) => r.status === 429);
       expect(limited).toHaveLength(1);
       expect(limited[0].headers['retry-after']).toBe('1');
@@ -468,23 +467,23 @@ describe('/v1 public API', () => {
       expect(await db.collection('jobs').countDocuments()).toBe(50); // the refused request created nothing
 
       // The limit is per key: another project's key is unaffected in the same second.
-      const unaffected = await request(a).get('/v1/jobs/x').set(other.auth);
-      expect(unaffected.status).toBe(404);
+      expect((await request(a).get('/v1/jobs/x').set(other.auth)).status).toBe(404);
       // The window is stored under the key's hash with a TTL expiry two seconds after it.
       const win = (await db.collection('rate_windows').find({}).toArray()).find((w) => w.count > 50)!;
+      expect(win.window).toBe(Math.floor(T0 / 1000));
       expect(win.key_hash).toMatch(/^[0-9a-f]{64}$/);
       expect(win.expires_at.getTime()).toBe((win.window + 2) * 1000);
       expect(JSON.stringify(win)).not.toContain(auth.Authorization.slice(7));
     });
 
     it('the budget is available again in the next second', async () => {
-      const a = createApp(cfg({ v1RateLimitPerSec: 2 }));
+      let t = T0;
+      const a = createApp(cfg({ v1RateLimitPerSec: 2, v1Now: () => t }));
       const { auth } = await setup();
-      await new Promise((r) => setTimeout(r, 1000 - (Date.now() % 1000) + 20));
       const get = () => request(a).get('/v1/jobs/x').set(auth);
       const first = await Promise.all([get(), get(), get()]);
       expect(first.map((r) => r.status).sort()).toEqual([404, 404, 429]);
-      await new Promise((r) => setTimeout(r, 1100));
+      t += 1000;
       expect((await get()).status).toBe(404);
     });
 

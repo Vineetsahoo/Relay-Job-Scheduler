@@ -21,22 +21,34 @@ const COLLECTION = 'rate_windows';
 const DUPLICATE_KEY = 11000;
 const OFFSET_REFRESH_MS = 30_000;
 
-let offset = { ms: 0, measuredAt: 0 };
+export interface DbClock {
+  /** Current time in ms on the database's clock (local clock plus the measured offset). */
+  nowMs(db: Db): Promise<number>;
+}
 
-/** Database time minus local time, measured around a `hello` round trip. */
-async function dbClockOffsetMs(db: Db): Promise<number> {
-  const local = Date.now();
-  if (local - offset.measuredAt < OFFSET_REFRESH_MS) return offset.ms;
-  try {
-    const before = Date.now();
-    const hello = await db.command({ hello: 1 });
-    const after = Date.now();
-    const dbTime = (hello.localTime as Date).getTime();
-    offset = { ms: dbTime - (before + after) / 2, measuredAt: after };
-  } catch {
-    offset = { ms: offset.ms, measuredAt: local - OFFSET_REFRESH_MS + 5_000 }; // retry soon
-  }
-  return offset.ms;
+/**
+ * Measures database time minus local time around a `hello` round trip and reuses it for
+ * OFFSET_REFRESH_MS. `localNow` is injectable so the logic is testable without a server.
+ */
+export function createDbClock(localNow: () => number = Date.now): DbClock {
+  let offset = { ms: 0, measuredAt: -Infinity };
+  return {
+    async nowMs(db) {
+      const local = localNow();
+      if (local - offset.measuredAt >= OFFSET_REFRESH_MS) {
+        try {
+          const hello = await db.command({ hello: 1 });
+          const after = localNow();
+          // The server stamped localTime somewhere inside the round trip: assume its middle.
+          offset = { ms: (hello.localTime as Date).getTime() - (local + after) / 2, measuredAt: after };
+        } catch {
+          // Keep the old offset and try again in 5 s.
+          offset = { ms: offset.ms, measuredAt: local - OFFSET_REFRESH_MS + 5_000 };
+        }
+      }
+      return localNow() + offset.ms;
+    },
+  };
 }
 
 async function countRequest(db: Db, keyHash: string, window: number): Promise<number> {
@@ -55,11 +67,17 @@ async function countRequest(db: Db, keyHash: string, window: number): Promise<nu
   }
 }
 
+export interface RateLimitOptions {
+  /** Fixes "now" in ms (tests). Without it the window comes from the database clock. */
+  now?: () => number;
+}
+
 /** Express middleware: at most `limitPerSec` requests per second per API key (requireApiKey must run first). */
-export function rateLimitPerKey(limitPerSec: number) {
+export function rateLimitPerKey(limitPerSec: number, opts: RateLimitOptions = {}) {
+  const clock = createDbClock();
   return asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
     const db = getDb();
-    const window = Math.floor((Date.now() + (await dbClockOffsetMs(db))) / 1000);
+    const window = Math.floor((opts.now ? opts.now() : await clock.nowMs(db)) / 1000);
     const count = await countRequest(db, req.apiKeyHash as string, window);
     if (count > limitPerSec) {
       res.setHeader('Retry-After', '1');

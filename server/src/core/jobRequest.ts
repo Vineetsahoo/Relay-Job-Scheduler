@@ -23,10 +23,14 @@ import { cancelJob, CancelContentionError } from './cancel';
 
 export const MAX_HTTP_BODY_BYTES = 262144;
 
+/** Longest delay a caller may ask for: a retry delay of 30 days, a start delay of 365 days. */
+export const MAX_RETRY_DELAY_SECONDS = 30 * 24 * 3600;
+export const MAX_START_DELAY_SECONDS = 365 * 24 * 3600;
+
 export const retrySchema = z.object({
   strategy: z.enum(['fixed', 'linear', 'exponential']),
-  base_delay_seconds: z.number().int().min(0),
-  max_delay_seconds: z.number().int().min(0),
+  base_delay_seconds: z.number().int().min(0).max(MAX_RETRY_DELAY_SECONDS),
+  max_delay_seconds: z.number().int().min(0).max(MAX_RETRY_DELAY_SECONDS),
   max_attempts: z.number().int().min(1).max(100),
 });
 
@@ -54,6 +58,12 @@ export interface JobInput {
   retry?: RetrySnapshot;
   timeoutSeconds?: number;
 }
+
+/** Refinement for create schemas: run_at and delay_seconds both set is ambiguous. */
+export const runAtXorDelay = {
+  check: (v: { run_at?: string; delay_seconds?: number }) => !(v.run_at !== undefined && v.delay_seconds !== undefined),
+  message: 'send either run_at or delay_seconds, not both',
+};
 
 /** When a job should run, from run_at / delay_seconds (run_at wins). */
 export function resolveRunAt(runAt?: string, delaySeconds?: number): Date {

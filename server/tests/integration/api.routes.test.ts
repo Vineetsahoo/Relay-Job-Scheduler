@@ -172,6 +172,25 @@ describe('api routes', () => {
     });
   });
 
+  describe('start time and retry bounds (Task 5.2)', () => {
+    it('run_at with delay_seconds is 400, delay_seconds is capped at a year, retry delays at 30 days', async () => {
+      const { queue, auth } = await setup();
+      const send = (b: object) => request(app).post('/api/jobs').set(auth).send({ queue_id: queue.id, type: 'noop', ...b });
+      const runAt = new Date(Date.now() + 60_000).toISOString();
+      expect((await send({ run_at: runAt, delay_seconds: 5 })).status).toBe(400);
+      expect((await send({ delay_seconds: 365 * 24 * 3600 })).status).toBe(201);
+      expect((await send({ delay_seconds: 365 * 24 * 3600 + 1 })).status).toBe(400);
+      const recurring = (retry: object) =>
+        request(app)
+          .post('/api/jobs/recurring')
+          .set(auth)
+          .send({ queue_id: queue.id, name: 'n', cron_expression: '* * * * *', job_type: 'noop', retry });
+      const retry = { strategy: 'fixed', base_delay_seconds: 1, max_delay_seconds: 30 * 24 * 3600, max_attempts: 3 };
+      expect((await recurring(retry)).status).toBe(201);
+      expect((await recurring({ ...retry, max_delay_seconds: 30 * 24 * 3600 + 1 })).status).toBe(400);
+    });
+  });
+
   describe('http jobs on the dashboard path (Task 5.2, Review Focus 3)', () => {
     const url = 'https://hooks.example.com/relay';
 

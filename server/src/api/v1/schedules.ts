@@ -7,7 +7,18 @@ import { buildScheduleDoc, buildSchedulePatch } from '../../core/schedules';
 import { toPublicScheduledJob } from '../../security/publicShapes';
 import { findProjectQueue, findProjectSchedule } from './scope';
 
-/** Cron templates under /v1/schedules, scoped to the key's project (spec S5, R9). */
+/**
+ * Cron templates under /v1/schedules: create, list, patch, delete (spec S5, R9).
+ *
+ * Invariants: (1) A template is reachable only through a queue of the key's project: `queue` is
+ * resolved by { project_id, name } on create, and an id through its queue on get/patch/delete;
+ * anything else is a 404 `Not found`. (2) PATCH is strict: `queue_id` and `queue` (and any unknown
+ * key) are a 400, because a template never moves between queues; delete and recreate instead.
+ * (3) Cron and timezone are validated by core/schedules.ts on create and on patch, and
+ * `next_run_at` is recomputed when either changes, so the scheduler never meets a template that
+ * errors on every pass. (4) The payload takes the same path as a job's: http headers are stored
+ * only as `payload.headers_enc` and responses are redacted. Bodies are limited to 300 KB.
+ */
 
 const BODY_LIMIT = '300kb';
 

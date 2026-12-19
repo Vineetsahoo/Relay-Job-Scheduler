@@ -3,7 +3,14 @@ import { z } from 'zod';
 import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertQueueAccess } from './queues';
-import { createJob, createJobBatch, cancelJobOrThrow, retrySchema } from '../core/jobRequest';
+import {
+  createJob,
+  createJobBatch,
+  cancelJobOrThrow,
+  retrySchema,
+  runAtXorDelay,
+  MAX_START_DELAY_SECONDS,
+} from '../core/jobRequest';
 import { buildScheduleDoc } from '../core/schedules';
 import {
   toPublicJob,
@@ -35,11 +42,13 @@ const baseJobFields = {
 // ----------------------------------------------------------------------------
 // POST /api/jobs — create a single job: immediate, delayed, or scheduled
 // ----------------------------------------------------------------------------
-const createJobSchema = z.object({
-  ...baseJobFields,
-  run_at: z.string().datetime().optional(),
-  delay_seconds: z.number().int().min(0).optional(),
-});
+const createJobSchema = z
+  .object({
+    ...baseJobFields,
+    run_at: z.string().datetime().optional(),
+    delay_seconds: z.number().int().min(0).max(MAX_START_DELAY_SECONDS).optional(),
+  })
+  .refine(runAtXorDelay.check, runAtXorDelay.message);
 
 router.post(
   '/',

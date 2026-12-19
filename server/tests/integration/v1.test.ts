@@ -141,6 +141,32 @@ describe('/v1 public API', () => {
       expect(clash.status).toBe(400);
     });
 
+    it('run_at together with delay_seconds is 400; delays and retry values are bounded', async () => {
+      const { queue, auth } = await setup();
+      const url = `/v1/queues/${queue.name}/jobs`;
+      const both = await post(app, url, auth).send({ type: 'noop', run_at: new Date(Date.now() + 60_000).toISOString(), delay_seconds: 5 });
+      expect(both.status).toBe(400);
+      expect(JSON.stringify(both.body)).toContain('either run_at or delay_seconds');
+
+      const year = 365 * 24 * 3600;
+      expect((await post(app, url, auth).send({ type: 'noop', delay_seconds: year })).status).toBe(201);
+      expect((await post(app, url, auth).send({ type: 'noop', delay_seconds: year + 1 })).status).toBe(400);
+      expect((await post(app, url, auth).send({ type: 'noop', delay_seconds: 1e300 })).status).toBe(400);
+      const retry = { strategy: 'fixed', base_delay_seconds: 1, max_delay_seconds: 2, max_attempts: 3 };
+      const month = 30 * 24 * 3600;
+      expect((await post(app, url, auth).send({ type: 'noop', retry: { ...retry, max_delay_seconds: month } })).status).toBe(201);
+      expect((await post(app, url, auth).send({ type: 'noop', retry: { ...retry, base_delay_seconds: month + 1 } })).status).toBe(400);
+      expect((await post(app, url, auth).send({ type: 'noop', retry: { ...retry, max_delay_seconds: 1e300 } })).status).toBe(400);
+      // The same bounds apply to schedule templates.
+      const sched = await post(app, '/v1/schedules', auth).send({
+        queue: queue.name, name: 's', cron: '* * * * *', type: 'noop', retry: { ...retry, base_delay_seconds: month + 1 },
+      });
+      expect(sched.status).toBe(400);
+      // And in a batch item.
+      const batch = await post(app, `${url}/batch`, auth).send({ jobs: [{ type: 'noop', run_at: new Date(Date.now() + 60_000).toISOString(), delay_seconds: 1 }] });
+      expect(batch.status).toBe(400);
+    });
+
     it('rejects an invalid body with 400 and does not create a job', async () => {
       const { queue, auth } = await setup();
       const url = `/v1/queues/${queue.name}/jobs`;
@@ -264,6 +290,14 @@ describe('/v1 public API', () => {
       expect((await post(app, url, auth).send({ jobs: many })).status).toBe(201);
       expect((await post(app, url, auth).send({ jobs: [...many, { type: 'noop' }] })).status).toBe(400);
       expect((await post(app, url, auth).send({ jobs: [] })).status).toBe(400);
+    });
+
+    it('the Idempotency-Key header is not supported on batch: 400, nothing created', async () => {
+      const { queue, auth } = await setup();
+      const res = await post(app, `/v1/queues/${queue.name}/jobs/batch`, auth).set('Idempotency-Key', 'k').send({ jobs: [{ type: 'noop' }] });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/not supported on batch/);
+      expect(await db.collection('jobs').countDocuments()).toBe(0);
     });
 
     it('applies the byte limit to batch items and creates nothing when one is over', async () => {

@@ -6,6 +6,7 @@ import { asyncHandler, ApiError } from '../middleware/errors';
 import { ADMIN_ROLES, OrgRole, assertOrgRole } from '../security/roles';
 import { generateApiKey, newEncryptedSigningSecret, SIGNING_SECRET_OVERLAP_MS } from '../security/apiKeys';
 import { toPublicOrganization, toPublicProject } from '../security/publicShapes';
+import { requiredQueryString } from '../utils/query';
 
 const router = Router();
 
@@ -102,8 +103,7 @@ router.post(
 router.get(
   '/projects',
   asyncHandler(async (req, res) => {
-    const organizationId = req.query.organization_id as string | undefined;
-    if (!organizationId) throw new ApiError(400, 'organization_id query param is required');
+    const organizationId = requiredQueryString(req, 'organization_id');
     await assertOrgMember(req.user!.id, organizationId);
 
     const db = getDb();

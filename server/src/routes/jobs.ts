@@ -12,6 +12,7 @@ import {
   toPublicScheduledJob,
 } from '../security/publicShapes';
 import { getPageParams, paginatedResponse } from '../utils/pagination';
+import { queryString, requiredQueryString } from '../utils/query';
 
 const router = Router();
 
@@ -140,8 +141,7 @@ router.post(
 router.get(
   '/recurring',
   asyncHandler(async (req, res) => {
-    const queueId = req.query.queue_id as string;
-    if (!queueId) throw new ApiError(400, 'queue_id query param is required');
+    const queueId = requiredQueryString(req, 'queue_id');
     await assertQueueAccess(req.user!.id, queueId);
 
     const db = getDb();
@@ -186,11 +186,10 @@ router.patch(
 router.get(
   '/',
   asyncHandler(async (req, res) => {
-    const queueId = req.query.queue_id as string | undefined;
-    if (!queueId) throw new ApiError(400, 'queue_id query param is required');
+    const queueId = requiredQueryString(req, 'queue_id');
     await assertQueueAccess(req.user!.id, queueId);
 
-    const status = req.query.status as string | undefined;
+    const status = queryString(req, 'status');
     const { page, limit, offset: skip } = getPageParams(req);
 
     const db = getDb();

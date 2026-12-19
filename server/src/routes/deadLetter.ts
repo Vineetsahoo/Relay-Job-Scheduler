@@ -3,6 +3,7 @@ import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertQueueAccess } from './queues';
 import { toPublicDeadLetterEntry } from '../security/publicShapes';
+import { requiredQueryString } from '../utils/query';
 
 const router = Router();
 
@@ -10,8 +11,7 @@ const router = Router();
 router.get(
   '/',
   asyncHandler(async (req, res) => {
-    const queueId = req.query.queue_id as string;
-    if (!queueId) throw new ApiError(400, 'queue_id query param is required');
+    const queueId = requiredQueryString(req, 'queue_id');
     await assertQueueAccess(req.user!.id, queueId);
 
     const db = getDb();
@@ -54,8 +54,7 @@ router.delete(
 router.delete(
   '/',
   asyncHandler(async (req, res) => {
-    const queueId = req.query.queue_id as string;
-    if (!queueId) throw new ApiError(400, 'queue_id query param is required');
+    const queueId = requiredQueryString(req, 'queue_id');
     await assertQueueAccess(req.user!.id, queueId);
 
     const db = getDb();

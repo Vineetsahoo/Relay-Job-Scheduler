@@ -72,6 +72,9 @@ export function createApp(cfg: AppConfig = config): Express {
   // Off unless TRUST_PROXY says so: otherwise a client could send its own X-Forwarded-For
   // and choose which rate-limit bucket it lands in.
   app.set('trust proxy', cfg.trustProxy);
+  // "simple" (node querystring) never builds nested objects, so `?id[$ne]=x` cannot become a Mongo
+  // operator; utils/query.ts is the second layer.
+  app.set('query parser', 'simple');
   app.use(helmet());
 
   // Simple structured request logging

@@ -4,6 +4,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertProjectAccess } from './projects';
+import { requiredQueryString } from '../utils/query';
 
 const router = Router();
 
@@ -94,8 +95,7 @@ router.post(
 router.get(
   '/',
   asyncHandler(async (req, res) => {
-    const projectId = req.query.project_id as string | undefined;
-    if (!projectId) throw new ApiError(400, 'project_id query param is required');
+    const projectId = requiredQueryString(req, 'project_id');
     await assertProjectAccess(req.user!.id, projectId);
 
     const db = getDb();

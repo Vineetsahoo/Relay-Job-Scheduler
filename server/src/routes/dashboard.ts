@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { getDb } from '../db/client';
-import { asyncHandler, ApiError } from '../middleware/errors';
+import { asyncHandler } from '../middleware/errors';
 import { assertProjectAccess } from './projects';
+import { requiredQueryString } from '../utils/query';
 
 const router = Router();
 
@@ -9,8 +10,7 @@ const router = Router();
 router.get(
   '/summary',
   asyncHandler(async (req, res) => {
-    const projectId = req.query.project_id as string;
-    if (!projectId) throw new ApiError(400, 'project_id query param is required');
+    const projectId = requiredQueryString(req, 'project_id');
     await assertProjectAccess(req.user!.id, projectId);
 
     const db = getDb();
@@ -53,8 +53,7 @@ router.get(
 router.get(
   '/throughput',
   asyncHandler(async (req, res) => {
-    const projectId = req.query.project_id as string;
-    if (!projectId) throw new ApiError(400, 'project_id query param is required');
+    const projectId = requiredQueryString(req, 'project_id');
     await assertProjectAccess(req.user!.id, projectId);
 
     const hours = Math.min(168, Math.max(1, parseInt(String(req.query.hours ?? '24'), 10) || 24));

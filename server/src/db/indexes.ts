@@ -56,6 +56,8 @@ export const INDEX_SPECS: IndexSpec[] = [
     options: { partialFilterExpression: { status: 'running' } },
   },
   { collection: 'jobs', key: { status: 1 } },
+  // Scrape-time gauges (relay_jobs, relay_slot_drift) group by queue and status from this index alone.
+  { collection: 'jobs', key: { queue_id: 1, status: 1 } },
   { collection: 'jobs', key: { batch_id: 1 }, options: { partialFilterExpression: STRING_KEY('batch_id') } },
   {
     collection: 'jobs',

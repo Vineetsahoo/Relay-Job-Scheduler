@@ -3,6 +3,7 @@ import parser from 'cron-parser';
 import { ScheduledJobDoc } from '../types';
 import { buildJobDoc, resolveJobTimeoutMs, resolveQueueDefaults } from './jobDoc';
 import { insertJob } from './createJobs';
+import { metrics } from './metrics';
 
 /**
  * Exactly-once cron materialization (spec 6.6, B2, B8, R9).
@@ -19,7 +20,7 @@ import { insertJob } from './createJobs';
  * creates a job and never repeats a failing insert.
  */
 
-/** Counter for Task 7.1 to expose as relay_template_errors. */
+/** In-process tally (tests); each increment is mirrored by relay_template_errors_total. */
 export const cronStats = { templateErrors: 0 };
 
 // A leap-day schedule (0 0 29 2 *) can be up to 4 years out; allow that plus slack.
@@ -154,6 +155,7 @@ export async function materializeDue(db: Db, now: Date = new Date(), limit = 100
     } catch (err) {
       result.errors++;
       cronStats.templateErrors++;
+      metrics.templateErrors.inc();
       console.error(`[cron] template ${t.id} failed`, err);
     }
   }

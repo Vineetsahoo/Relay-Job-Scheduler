@@ -3,6 +3,8 @@ import { v4 as uuidv4, v5 as uuidv5 } from 'uuid';
 import { ClaimedJob, ExecutionStatus } from '../types';
 import { computeRetryDelaySeconds, hasExhaustedRetries } from '../jobs/retryPolicy';
 import { releaseSlotForJob } from './slots';
+import { deadLetterReason, metrics, safeLabel, typeLabel } from './metrics';
+import { jobLog } from './jobLog';
 
 /**
  * Ending an attempt (spec 6.2, 6.7, B7, R3).
@@ -56,6 +58,7 @@ export async function finishAttempt(
   let message: string;
   let level: 'info' | 'warn' | 'error' = 'info';
   let dead: { reason: string; error: string } | null = null;
+  let retryDelaySeconds: number | null = null;
 
   let effective: Exclude<AttemptOutcome, { kind: 'lost' }>;
   if (outcome.kind === 'lost') {
@@ -101,6 +104,7 @@ export async function finishAttempt(
         f.retryAfterSeconds !== undefined && Number.isFinite(f.retryAfterSeconds)
           ? Math.min(Math.max(1, Math.round(f.retryAfterSeconds)), retry.max_delay_seconds)
           : computeRetryDelaySeconds(retry, attempt, opts.random);
+      retryDelaySeconds = delaySeconds;
       set = {
         ...common,
         status: 'retrying',
@@ -134,19 +138,26 @@ export async function finishAttempt(
   if (res.matchedCount !== 1) return 'fenced_out';
 
   // Reaped docs may have no execution (e.g. the claimer died before inserting it).
+  let durationMs: number | undefined;
   if (job.execution_id) {
-    await db.collection('job_executions').updateOne({ id: job.execution_id, status: 'running' }, [
-      {
-        $set: {
-          status: execStatus,
-          finished_at: '$$NOW',
-          duration_ms: { $dateDiff: { startDate: '$started_at', endDate: '$$NOW', unit: 'millisecond' } },
-          error: lit(execError),
-          http_status: lit(httpStatus ?? null),
+    const exec = await db.collection('job_executions').findOneAndUpdate(
+      { id: job.execution_id, status: 'running' },
+      [
+        {
+          $set: {
+            status: execStatus,
+            finished_at: '$$NOW',
+            duration_ms: { $dateDiff: { startDate: '$started_at', endDate: '$$NOW', unit: 'millisecond' } },
+            error: lit(execError),
+            http_status: lit(httpStatus ?? null),
+          },
         },
-      },
-    ]);
+      ],
+      { returnDocument: 'after', projection: { duration_ms: 1 } }
+    );
+    if (typeof exec?.duration_ms === 'number') durationMs = exec.duration_ms;
   }
+  recordEnded(job, outcome.kind, effective.kind, attempt, durationMs, dead, retryDelaySeconds, execError, httpStatus);
   if (dead) {
     // Before the slot release, and keyed deterministically: a replay upserts the same entry.
     const id = uuidv5(`${job.id}:${job.fence}`, DLQ_NAMESPACE);
@@ -178,4 +189,46 @@ export async function finishAttempt(
     created_at: new Date(),
   });
   return 'applied';
+}
+
+/**
+ * Metrics and log lines for an attempt this writer just ended (called only after the
+ * fenced update matched, so each attempt is counted exactly once). Never throws.
+ */
+function recordEnded(
+  job: ClaimedJob,
+  requested: AttemptOutcome['kind'],
+  effective: 'completed' | 'failed' | 'released',
+  attempt: number,
+  durationMs: number | undefined,
+  dead: { reason: string; error: string } | null,
+  retryDelaySeconds: number | null,
+  error: string | null,
+  httpStatus: number | undefined
+): void {
+  try {
+    const queue = safeLabel(job.queue_id);
+    const outcome = requested === 'lost' ? 'lost' : effective;
+    if (durationMs !== undefined) {
+      metrics.jobDuration.observe({ queue, type: typeLabel(job.type), outcome }, durationMs / 1000);
+    }
+    const base = { job_id: job.id, fence: job.fence, worker_id: job.lease_owner, queue_id: job.queue_id, attempt, duration_ms: durationMs };
+    if (requested === 'lost') jobLog('lost', { ...base, error });
+    if (effective === 'completed') jobLog('completed', { ...base, http_status: httpStatus });
+    else if (effective === 'released') {
+      metrics.releases.inc();
+      jobLog('released', base);
+    } else {
+      if (requested !== 'lost') jobLog('failed', { ...base, http_status: httpStatus, error });
+      if (dead) {
+        metrics.deadLetter.inc({ queue, reason: deadLetterReason(dead.reason) });
+        jobLog('dead_letter', { ...base, reason: dead.reason });
+      } else {
+        metrics.retries.inc({ queue });
+        jobLog('retrying', { ...base, delay_seconds: retryDelaySeconds ?? undefined });
+      }
+    }
+  } catch {
+    /* observability must not break the attempt */
+  }
 }

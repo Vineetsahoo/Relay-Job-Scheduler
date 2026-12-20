@@ -12,6 +12,8 @@ import { reapExpiredLeases, repairSlots } from './reaper';
 import { DEFAULT_TIMEOUT_MS } from './constants';
 import { materializeDue } from './cron';
 import { takeToken, refundToken } from './rateLimit';
+import { metrics, safeLabel } from './metrics';
+import { jobLog } from './jobLog';
 
 /**
  * RelayWorker: the poll / execute / shutdown loop (spec 6.2, 6.3, 6.5, B5, B11, R3, R6).
@@ -97,6 +99,11 @@ export class RelayWorker {
       renewIntervalMs: 0,
       ...opts,
     };
+  }
+
+  /** True between a successful start() and the beginning of stop(); used by the worker /health. */
+  get isRunning(): boolean {
+    return this.started && !this.stopping;
   }
 
   get activeCount(): number {
@@ -212,6 +219,7 @@ export class RelayWorker {
             break;
           }
           tokenTaken = true;
+          metrics.claimAttempts.inc({ queue: safeLabel(queue.id) });
           job = await claim(this.db, queue.id, this.id, reservation);
         } catch (err) {
           console.error('[worker] claim error', err);
@@ -222,6 +230,8 @@ export class RelayWorker {
           await this.giveBack(queue, reservation, true);
           break;
         }
+        metrics.claims.inc({ queue: safeLabel(queue.id) });
+        jobLog('claimed', { job_id: job.id, fence: job.fence, worker_id: this.id, queue_id: job.queue_id, attempt: (job.attempt_count ?? 0) + 1 });
         if (this.stopping) {
           // Claimed while stop() was draining: hand it straight back, never execute.
           try {
@@ -287,11 +297,16 @@ export class RelayWorker {
         .then((r) => {
           if (r === 'fenced_out') {
             fencedOut = true;
+            metrics.leaseRenewalErrors.inc({ kind: 'fenced' });
+            jobLog('lost', { job_id: job.id, fence: job.fence, worker_id: this.id, queue_id: job.queue_id, reason: 'fenced_out' });
             clearInterval(renewTimer);
             ac.abort('fenced_out');
           }
         })
-        .catch((err) => console.warn(`[worker] lease renewal failed for job ${job.id} (will retry)`, err))
+        .catch((err) => {
+          metrics.leaseRenewalErrors.inc({ kind: 'transient' });
+          jobLog('lease_renewal_error', { job_id: job.id, fence: job.fence, worker_id: this.id, queue_id: job.queue_id, kind: 'transient', error: err });
+        })
         .finally(() => {
           renewing = false;
         });
@@ -325,6 +340,7 @@ export class RelayWorker {
       try {
         const handler = getHandler(job.type);
         if (!handler) throw new Error(`No handler registered for job type '${job.type}'`);
+        jobLog('started', { job_id: job.id, fence: job.fence, worker_id: this.id, queue_id: job.queue_id, attempt: (job.attempt_count ?? 0) + 1 });
         await log(`Attempt ${(job.attempt_count ?? 0) + 1} started by ${this.o.name}`);
         if (ac.signal.aborted) throw new Error(`aborted: ${String(ac.signal.reason)}`);
         const handlerPromise = Promise.resolve().then(() =>
@@ -364,6 +380,9 @@ export class RelayWorker {
       if (fencedOut || entry.abandoned) return;
       try {
         const res = await finish(this.db, job, outcome);
+        if (res === 'fenced_out') {
+          jobLog('lost', { job_id: job.id, fence: job.fence, worker_id: this.id, queue_id: job.queue_id, reason: 'fenced_out' });
+        }
         // A job handed back at shutdown never really ran: its start token goes back too.
         if (outcome.kind === 'released' && res === 'applied') {
           await rateLimitHooks.refundToken(this.db, job.queue_id).catch((err) => console.error('[worker] refundToken failed', err));

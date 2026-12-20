@@ -1,6 +1,7 @@
 import { Db } from 'mongodb';
 import { ClaimedJob } from '../types';
 import { finishAttempt } from './attempt';
+import { metrics } from './metrics';
 
 /**
  * Lease reaper and slot repair (spec 6.2, 6.3, B4, B11, R1, R7).
@@ -40,7 +41,10 @@ export async function reapExpiredLeases(db: Db, limit = 100): Promise<number> {
     // reservation_id is absent: finishAttempt releases the slot by job_id.
     const job = { ...rest, execution_id: exec?.id } as ClaimedJob;
     // requireExpiredLease: the read above may be stale; the write re-checks expiry.
-    if ((await finishAttempt(db, job, { kind: 'lost' }, { requireExpiredLease: true })) === 'applied') applied++;
+    if ((await finishAttempt(db, job, { kind: 'lost' }, { requireExpiredLease: true })) === 'applied') {
+      applied++;
+      metrics.leasesReaped.inc();
+    }
   }
   return applied;
 }

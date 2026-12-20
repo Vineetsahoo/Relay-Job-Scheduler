@@ -16,6 +16,7 @@ import { getDb } from './db/client';
 import { assertSchemaVersion, SCHEMA_VERSION } from './db/migrations';
 import { createV1Router } from './api/v1';
 import { config, Config } from './config';
+import { metricsHandler } from './core/metrics';
 
 /**
  * The API application, built without listening (spec S10), so tests drive it with supertest
@@ -30,7 +31,7 @@ import { config, Config } from './config';
  */
 
 export type AppConfig = Pick<Config, 'dashboardOrigin' | 'trustProxy' | 'allowRegistration'> &
-  Partial<Pick<Config, 'v1RateLimitPerSec'>> & {
+  Partial<Pick<Config, 'v1RateLimitPerSec' | 'metricsToken'>> & {
     /** Test seam: fixes the clock of the /v1 rate limit (ms). */
     v1Now?: () => number;
   };
@@ -99,7 +100,8 @@ export function createApp(cfg: AppConfig = config): Express {
   app.get('/health', health);
   app.get('/ready', ready);
 
-  // TODO(Task 7.1): app.get('/metrics', metricsAuth, metricsHandler) goes here.
+  // Bearer METRICS_TOKEN when set, loopback peers only otherwise (never X-Forwarded-For).
+  app.get('/metrics', metricsHandler('api', { token: cfg.metricsToken }));
   // Before the /api stack: /v1 has its own body limits (300 KB single job, 5 MB batch) and
   // API-key auth, not cors/JWT.
   app.use('/v1', createV1Router(cfg.v1RateLimitPerSec ?? config.v1RateLimitPerSec, { now: cfg.v1Now }));

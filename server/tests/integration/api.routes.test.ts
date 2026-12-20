@@ -92,6 +92,87 @@ describe('api routes', () => {
     });
   });
 
+  describe('queue limits (Task 6.1)', () => {
+    const rl = (max: unknown, per_seconds: unknown) => ({ max, per_seconds });
+    it('creates a queue with a rate limit and a default timeout', async () => {
+      const { project, auth } = await setup();
+      const res = await request(app)
+        .post('/api/queues')
+        .set(auth)
+        .send({ project_id: project.id, name: 'limited', rate_limit: rl(10, 1), default_timeout_seconds: 60 });
+      expect(res.status).toBe(201);
+      expect(res.body.rate_limit).toEqual({ max: 10, per_seconds: 1 });
+      expect(res.body.default_timeout_seconds).toBe(60);
+      const plain = await request(app).post('/api/queues').set(auth).send({ project_id: project.id, name: 'plain' });
+      expect(plain.body.rate_limit).toBeNull();
+      expect(plain.body.default_timeout_seconds).toBe(300);
+    });
+
+    it('rejects out-of-range, non-integer and unknown-key values on create and patch', async () => {
+      const { project, queue, auth } = await setup();
+      const bad: Record<string, unknown>[] = [
+        { rate_limit: rl(0, 1) },
+        { rate_limit: rl(10001, 1) },
+        { rate_limit: rl(10, 0) },
+        { rate_limit: rl(10, 3601) },
+        { rate_limit: rl(1.5, 1) },
+        { rate_limit: rl(10, 1.5) },
+        { rate_limit: rl('10', 1) },
+        { rate_limit: { max: 10 } },
+        { rate_limit: { max: 10, per_seconds: 1, burst: 5 } },
+        { rate_limit: 5 },
+        { default_timeout_seconds: 0 },
+        { default_timeout_seconds: 901 },
+        { default_timeout_seconds: 1.5 },
+        { default_timeout_seconds: null },
+      ];
+      for (const b of bad) {
+        const created = await request(app).post('/api/queues').set(auth).send({ project_id: project.id, name: 'x', ...b });
+        expect({ b, status: created.status }).toEqual({ b, status: 400 });
+        const patched = await request(app).patch(`/api/queues/${queue.id}`).set(auth).send(b);
+        expect({ b, status: patched.status }).toEqual({ b, status: 400 });
+      }
+      expect(await db.collection('queues').countDocuments({ project_id: project.id })).toBe(1);
+    });
+
+    it('accepts the bounds', async () => {
+      const { queue, auth } = await setup();
+      for (const b of [
+        { rate_limit: rl(1, 1), default_timeout_seconds: 1 },
+        { rate_limit: rl(10000, 3600), default_timeout_seconds: 900 },
+      ]) {
+        const res = await request(app).patch(`/api/queues/${queue.id}`).set(auth).send(b);
+        expect(res.status).toBe(200);
+        expect(res.body.rate_limit).toEqual(b.rate_limit);
+        expect(res.body.default_timeout_seconds).toBe(b.default_timeout_seconds);
+      }
+    });
+
+    it('patching null clears the limit and its bucket; other fields stay untouched', async () => {
+      const { queue, auth } = await setup();
+      await db.collection('queues').updateOne({ id: queue.id }, { $set: { running_count: 2 } });
+      await request(app).patch(`/api/queues/${queue.id}`).set(auth).send({ rate_limit: rl(5, 10), is_paused: true });
+      await db.collection('queues').updateOne({ id: queue.id }, { $set: { tokens: 1, refilled_at: new Date() } });
+
+      // A patch that leaves rate_limit out keeps the limit and the bucket.
+      const other = await request(app).patch(`/api/queues/${queue.id}`).set(auth).send({ priority: 7 });
+      expect(other.body.rate_limit).toEqual({ max: 5, per_seconds: 10 });
+      expect((await db.collection('queues').findOne({ id: queue.id }))!.tokens).toBe(1);
+
+      const cleared = await request(app).patch(`/api/queues/${queue.id}`).set(auth).send({ rate_limit: null });
+      expect(cleared.status).toBe(200);
+      expect(cleared.body.rate_limit).toBeNull();
+      expect(cleared.body.is_paused).toBe(true);
+      expect(cleared.body.priority).toBe(7);
+      expect(cleared.body.running_count).toBe(2);
+      expect(cleared.body.concurrency_limit).toBe(queue.concurrency_limit);
+      expect(cleared.body.default_timeout_seconds).toBeUndefined();
+      const stored = (await db.collection('queues').findOne({ id: queue.id }))!;
+      expect(stored.tokens).toBeUndefined();
+      expect(stored.refilled_at).toBeUndefined();
+    });
+  });
+
   describe('pause (Task 2.3)', () => {
     it('pausing and resuming leaves running_count alone', async () => {
       const { queue, auth } = await setup();

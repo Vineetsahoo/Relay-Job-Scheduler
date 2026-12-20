@@ -5,6 +5,7 @@ import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertProjectAccess } from './projects';
 import { requiredQueryString } from '../utils/query';
+import { DEFAULT_TIMEOUT_MS } from '../core/constants';
 
 const router = Router();
 
@@ -17,11 +18,22 @@ async function assertQueueAccess(userId: string, queueId: string): Promise<strin
   return queue.project_id as string;
 }
 
+/** Spec 6.10: integers only, and no keys beyond these two. */
+const rateLimitSchema = z
+  .object({
+    max: z.number().int().min(1).max(10000),
+    per_seconds: z.number().int().min(1).max(3600),
+  })
+  .strict();
+const defaultTimeoutSchema = z.number().int().min(1).max(900);
+
 const createQueueSchema = z.object({
   project_id: z.string().uuid(),
   name: z.string().min(1).max(255),
   priority: z.number().int().default(0),
   concurrency_limit: z.number().int().min(1).default(5),
+  rate_limit: rateLimitSchema.nullable().default(null),
+  default_timeout_seconds: defaultTimeoutSchema.default(DEFAULT_TIMEOUT_MS / 1000),
   retry_policy: z
     .object({
       strategy: z.enum(['fixed', 'linear', 'exponential']),
@@ -65,6 +77,8 @@ router.post(
       priority: body.priority,
       concurrency_limit: body.concurrency_limit,
       is_paused: false,
+      rate_limit: body.rate_limit,
+      default_timeout_seconds: body.default_timeout_seconds,
       retry_policy_id: retryPolicyId,
       created_at: now,
     };
@@ -188,6 +202,8 @@ const updateQueueSchema = z.object({
   priority: z.number().int().optional(),
   concurrency_limit: z.number().int().min(1).optional(),
   is_paused: z.boolean().optional(),
+  rate_limit: rateLimitSchema.nullable().optional(),
+  default_timeout_seconds: defaultTimeoutSchema.optional(),
 });
 
 // PATCH /api/queues/:id — update config, or pause/resume
@@ -204,9 +220,14 @@ router.patch(
     const updates: Record<string, any> = {};
     for (const f of fields) updates[f] = body[f];
 
+    // Clearing the limit also drops the bucket, so setting one again starts full (6.10).
+    // Changing a non-null limit keeps it: takeToken clamps tokens to the new max.
+    const update: Record<string, any> = { $set: updates };
+    if (body.rate_limit === null) update.$unset = { tokens: '', refilled_at: '', last_take_ok: '' };
+
     const result = await db
       .collection('queues')
-      .findOneAndUpdate({ id: req.params.id }, { $set: updates }, { returnDocument: 'after' });
+      .findOneAndUpdate({ id: req.params.id }, update, { returnDocument: 'after' });
 
     if (!result) throw new ApiError(404, 'Queue not found');
     const { _id, ...data } = result as any;

@@ -11,6 +11,7 @@ import { renewLease, renewIntervalMs } from './lease';
 import { reapExpiredLeases, repairSlots } from './reaper';
 import { DEFAULT_TIMEOUT_MS } from './constants';
 import { materializeDue } from './cron';
+import { takeToken, refundToken } from './rateLimit';
 
 /**
  * RelayWorker: the poll / execute / shutdown loop (spec 6.2, 6.3, 6.5, B5, B11, R3, R6).
@@ -26,6 +27,11 @@ import { materializeDue } from './cron';
  *     a thrown renewal error is transient and retried on the next tick (R6).
  *   - stop() drains until shutdownDeadlineMs, then aborts the rest with reason
  *     'shutdown'; those attempts are `released` and consume no attempt (B11).
+ *   - Rate limit (R5): reserveSlot's probe returns null for an empty queue, so polling
+ *     one never touches the bucket. A token is taken only once a job is expected, and
+ *     is refunded on every path where none runs: takeToken denied (nothing taken),
+ *     claim null or throwing, a late claim released during stop(), and a running
+ *     attempt released at shutdown. Each path refunds at most once.
  *   - Every worker runs the reaper and repairSlots; heartbeats use DB time.
  *   - stop() waits for any in-flight poll first; a job claimed after stop began
  *     is released immediately instead of being executed, so none is orphaned.
@@ -50,10 +56,10 @@ export interface RunnerOptions {
   deps?: { renewLease?: typeof renewLease; finishAttempt?: typeof finishAttempt; claimJob?: typeof claimJob };
 }
 
-/** Seam for Task 6.1 (token bucket). Swap the members; runner internals stay untouched. */
+/** Token bucket calls (rateLimit.ts) behind a mutable seam, so tests can inject failures. */
 export const rateLimitHooks = {
-  takeToken: async (_db: Db, _queue: Record<string, any>): Promise<boolean> => true,
-  refundToken: async (_db: Db, _queue: Record<string, any>): Promise<void> => undefined,
+  takeToken: (db: Db, queueId: string): Promise<boolean> => takeToken(db, queueId),
+  refundToken: (db: Db, queueId: string): Promise<void> => refundToken(db, queueId),
 };
 
 /** Seam for the scheduler pass, so tests can swap it. Errors are caught by `tick`. */
@@ -201,7 +207,7 @@ export class RelayWorker {
         let tokenTaken = false;
         let job: ClaimedJob | null = null;
         try {
-          if (!(await rateLimitHooks.takeToken(this.db, queue))) {
+          if (!(await rateLimitHooks.takeToken(this.db, queue.id))) {
             await returnSlot(this.db, queue.id, reservation);
             break;
           }
@@ -223,7 +229,7 @@ export class RelayWorker {
           } catch (err) {
             console.error(`[worker] release of late claim ${job.id} failed; lease expiry will recover it`, err);
           }
-          await rateLimitHooks.refundToken(this.db, queue).catch(() => undefined);
+          await rateLimitHooks.refundToken(this.db, queue.id).catch(() => undefined);
           break;
         }
         remaining--;
@@ -246,7 +252,7 @@ export class RelayWorker {
     }
     if (!refund) return;
     try {
-      await rateLimitHooks.refundToken(this.db, queue);
+      await rateLimitHooks.refundToken(this.db, queue.id);
     } catch (err) {
       console.error('[worker] refundToken failed', err);
     }
@@ -357,7 +363,11 @@ export class RelayWorker {
       }
       if (fencedOut || entry.abandoned) return;
       try {
-        await finish(this.db, job, outcome);
+        const res = await finish(this.db, job, outcome);
+        // A job handed back at shutdown never really ran: its start token goes back too.
+        if (outcome.kind === 'released' && res === 'applied') {
+          await rateLimitHooks.refundToken(this.db, job.queue_id).catch((err) => console.error('[worker] refundToken failed', err));
+        }
       } catch (err) {
         console.error(`[worker] finishAttempt failed for job ${job.id}; lease expiry will recover it`, err);
       }

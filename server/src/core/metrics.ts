@@ -13,7 +13,8 @@
  *   - Scrape-time gauges (jobs, slot drift, stuck templates, workers) are computed
  *     from Mongo ONLY in the API scope, each with maxTimeMS and over indexed,
  *     bounded queries. A collector that fails is logged and its gauge is left
- *     empty; the scrape still answers 200. Worker scope serves local counters only.
+ *     empty; the scrape still answers 200. Worker scope serves local counters only, and its output is filtered so the
+ *     scrape-time gauges never appear there even if this process also ran the API.
  *   - /metrics needs `Authorization: Bearer <METRICS_TOKEN>` (constant-time compare)
  *     when the token is set, otherwise only loopback peers (socket address; the
  *     X-Forwarded-For header is never consulted).
@@ -175,6 +176,19 @@ export function refreshScrapeGauges(db: Db): Promise<void> {
   return refreshing;
 }
 
+const SCRAPE_GAUGE_NAMES = new Set(Object.keys(gaugeOf));
+
+/** Drops the HELP/TYPE/sample lines of the API-only gauges, whatever the process layout. */
+export function withoutScrapeGauges(text: string): string {
+  return text
+    .split('\n')
+    .filter((line) => {
+      const m = /^(?:# (?:HELP|TYPE) )?([A-Za-z_:][A-Za-z0-9_:]*)/.exec(line);
+      return !(m && SCRAPE_GAUGE_NAMES.has(m[1]));
+    })
+    .join('\n');
+}
+
 /* --------------------------------- handler --------------------------------- */
 
 const digest = (s: string) => createHash('sha256').update(s).digest();
@@ -216,7 +230,8 @@ export function metricsHandler(scope: 'api' | 'worker', opts: MetricsHandlerOpts
       console.error(JSON.stringify({ level: 'error', event: 'metrics_refresh_failed', error: String((err as Error)?.message ?? err).slice(0, 200) }));
     }
     try {
-      const body = await registry.metrics();
+      let body = await registry.metrics();
+      if (scope === 'worker') body = withoutScrapeGauges(body);
       res.statusCode = 200;
       res.setHeader('Content-Type', registry.contentType);
       res.end(body);

@@ -52,6 +52,18 @@ describe('/metrics access', () => {
     await metricsHandler('api', { token: '', getDb })(req('192.168.1.2'), r2);
     expect(r2.statusCode).toBe(403);
   });
+  it('worker scope output never carries scrape-time gauges, even when set in-process', async () => {
+    const { metrics } = await import('../../src/core/metrics');
+    metrics.jobs.set({ queue: 'q', status: 'queued' }, 3);
+    metrics.workers.set({ status: 'online' }, 1);
+    const r = fakeRes();
+    await metricsHandler('worker', { token: '' })(req('127.0.0.1'), r);
+    expect(r.body).not.toMatch(/relay_jobs\b|relay_workers|relay_slot_drift|relay_template_stuck/);
+    expect(r.body).toContain('relay_job_duration_seconds');
+    const a = fakeRes();
+    await metricsHandler('api', { token: '', getDb: () => ({}) as any })(req('127.0.0.1'), a);
+    expect(a.statusCode).toBe(200);
+  });
   it('worker scope never queries Mongo', async () => {
     const r = fakeRes();
     await metricsHandler('worker', { token: '', getDb: () => { throw new Error('no db in worker scope'); } })(req('127.0.0.1'), r);

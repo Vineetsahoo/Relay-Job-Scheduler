@@ -222,7 +222,7 @@ export class RelayWorker {
           metrics.claimAttempts.inc({ queue: safeLabel(queue.id) });
           job = await claim(this.db, queue.id, this.id, reservation);
         } catch (err) {
-          console.error('[worker] claim error', err);
+          jobLog('claim_error', { worker_id: this.id, queue_id: queue.id, error: err });
           await this.giveBack(queue, reservation, tokenTaken);
           break;
         }
@@ -237,7 +237,7 @@ export class RelayWorker {
           try {
             await finish(this.db, job, { kind: 'released' });
           } catch (err) {
-            console.error(`[worker] release of late claim ${job.id} failed; lease expiry will recover it`, err);
+            jobLog('release_failed', { job_id: job.id, fence: job.fence, worker_id: this.id, queue_id: job.queue_id, kind: 'late_claim', error: err });
           }
           await rateLimitHooks.refundToken(this.db, queue.id).catch(() => undefined);
           break;
@@ -245,7 +245,7 @@ export class RelayWorker {
         remaining--;
         claimed++;
         const p = this.execute({ ...job, queue_name: queue.name, project_id: queue.project_id } as ClaimedJob)
-          .catch((err) => console.error('[worker] execute error', err))
+          .catch((err) => jobLog('execute_error', { job_id: job!.id, fence: job!.fence, worker_id: this.id, queue_id: job!.queue_id, error: err }))
           .finally(() => this.inflight.delete(p));
         this.inflight.add(p);
       }
@@ -258,13 +258,13 @@ export class RelayWorker {
     try {
       await returnSlot(this.db, queue.id, reservation);
     } catch (err) {
-      console.error('[worker] returnSlot failed; repairSlots will recover it', err);
+      jobLog('return_slot_failed', { worker_id: this.id, queue_id: queue.id, error: err });
     }
     if (!refund) return;
     try {
       await rateLimitHooks.refundToken(this.db, queue.id);
     } catch (err) {
-      console.error('[worker] refundToken failed', err);
+      jobLog('refund_failed', { worker_id: this.id, queue_id: queue.id, error: err });
     }
   }
 
@@ -319,7 +319,7 @@ export class RelayWorker {
       try {
         await this.log(job, m, l);
       } catch (err) {
-        console.warn(`[worker] job log write failed for ${job.id}`, err);
+        jobLog('log_write_failed', { job_id: job.id, fence: job.fence, worker_id: this.id, queue_id: job.queue_id, error: err });
       }
     };
     entry.clear = () => {
@@ -385,10 +385,10 @@ export class RelayWorker {
         }
         // A job handed back at shutdown never really ran: its start token goes back too.
         if (outcome.kind === 'released' && res === 'applied') {
-          await rateLimitHooks.refundToken(this.db, job.queue_id).catch((err) => console.error('[worker] refundToken failed', err));
+          await rateLimitHooks.refundToken(this.db, job.queue_id).catch((err) => jobLog('refund_failed', { job_id: job.id, fence: job.fence, worker_id: this.id, queue_id: job.queue_id, error: err }));
         }
       } catch (err) {
-        console.error(`[worker] finishAttempt failed for job ${job.id}; lease expiry will recover it`, err);
+        jobLog('finish_failed', { job_id: job.id, fence: job.fence, worker_id: this.id, queue_id: job.queue_id, kind: outcome.kind, error: err });
       }
     } finally {
       entry.done = true;

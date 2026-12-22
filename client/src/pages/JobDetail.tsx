@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
-import { Job } from '../api/types';
+import { ExecutionStatus, Job, JobExecution } from '../api/types';
 import { JobStatusBadge, relativeTime } from '../components/StatusUI';
 
 export function JobDetailPage() {
@@ -100,36 +100,7 @@ export function JobDetailPage() {
       </div>
 
       <div className="section-heading">Attempt history</div>
-      {(job.executions ?? []).length === 0 ? (
-        <div className="empty-state">No attempts yet.</div>
-      ) : (
-        <div className="panel" style={{ padding: 0, marginBottom: 8 }}>
-          <table>
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>Status</th>
-                <th>Worker</th>
-                <th>Started</th>
-                <th>Duration</th>
-                <th>Error</th>
-              </tr>
-            </thead>
-            <tbody>
-              {job.executions!.map((ex) => (
-                <tr key={ex.id}>
-                  <td className="mono">{ex.attempt_number}</td>
-                  <td>{ex.status}</td>
-                  <td className="mono text-secondary">{ex.worker_id?.slice(0, 8) ?? '—'}</td>
-                  <td className="text-secondary">{relativeTime(ex.started_at)}</td>
-                  <td className="mono">{ex.duration_ms != null ? `${ex.duration_ms}ms` : '—'}</td>
-                  <td className="text-secondary" style={{ maxWidth: 240 }}>{ex.error ?? '—'}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      <AttemptTimeline job={job} />
 
       <div className="section-heading">Execution logs</div>
       <div className="panel mono" style={{ fontSize: 12.5, lineHeight: 1.7 }}>
@@ -146,5 +117,64 @@ export function JobDetailPage() {
         )}
       </div>
     </div>
+  );
+}
+
+const STATUS_HINT: Partial<Record<ExecutionStatus, string>> = {
+  lost: 'Worker stopped responding; Relay retried this job on another worker.',
+  released: 'Worker shut down before finishing; job was returned to the queue.',
+};
+const STATUS_BADGE: Record<ExecutionStatus, string> = {
+  running: 'running',
+  completed: 'completed',
+  failed: 'failed',
+  lost: 'dead_letter',
+  released: 'cancelled',
+};
+
+function httpTone(code: number): string {
+  return code >= 200 && code < 300 ? 'var(--success)' : code >= 400 ? 'var(--danger)' : 'var(--warning)';
+}
+
+/** What the receiver answered: the job result for the attempt that produced it, else the error. */
+function snippetFor(ex: JobExecution, job: Job): string | null {
+  const body = ex.result?.body ?? (ex.status === 'completed' && ex.attempt_number === job.attempt_count ? job.result?.body : undefined);
+  if (typeof body === 'string' && body !== '') return body.slice(0, 2000);
+  return ex.error;
+}
+
+function AttemptTimeline({ job }: { job: Job }) {
+  const executions = job.executions ?? [];
+  if (executions.length === 0) return <div className="empty-state">No attempts yet.</div>;
+  return (
+    <ol className="attempt-list" aria-label="Attempts">
+      {executions.map((ex) => {
+        const snippet = snippetFor(ex, job);
+        const hint = STATUS_HINT[ex.status];
+        return (
+          <li key={ex.id} className="attempt">
+            <div className="attempt-head">
+              <span className="attempt-num mono">#{ex.attempt_number}</span>
+              <span className={`badge badge-${STATUS_BADGE[ex.status] ?? 'cancelled'}`} title={hint} tabIndex={hint ? 0 : undefined}>
+                {ex.status}
+              </span>
+              <span className="attempt-stat mono" style={{ color: ex.http_status != null ? httpTone(ex.http_status) : undefined }}>
+                {ex.http_status != null ? `HTTP ${ex.http_status}` : 'no response'}
+              </span>
+              <span className="attempt-stat mono">{ex.duration_ms != null ? `${ex.duration_ms}ms` : '—'}</span>
+              <span className="attempt-stat mono text-secondary" title="Fencing token: a higher fence means a newer claim of the job">fence {ex.fence ?? '—'}</span>
+              <span className="attempt-stat text-secondary">{ex.worker_id?.slice(0, 8) ?? '—'} · {relativeTime(ex.started_at)}</span>
+            </div>
+            {hint && <div className="attempt-hint">{hint}</div>}
+            {snippet && (
+              <details className="attempt-snippet">
+                <summary>Response snippet</summary>
+                <pre className="mono">{snippet}</pre>
+              </details>
+            )}
+          </li>
+        );
+      })}
+    </ol>
   );
 }

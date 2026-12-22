@@ -272,6 +272,39 @@ describe('api routes', () => {
     });
   });
 
+  describe('attempt timeline (Task 8.3)', () => {
+    it('returns a lost and a completed attempt in order with fence, http_status and no secrets', async () => {
+      const { queue, auth } = await setup();
+      const job = await makeJob(db, queue.id, { status: 'completed', attempt_count: 2, fence: 2 });
+      const t0 = new Date(Date.now() - 60_000);
+      // Inserted newest first: the endpoint must order by attempt_number.
+      await db.collection('job_executions').insertMany([
+        {
+          id: 'exec-2', job_id: job.id, worker_id: 'w2', attempt_number: 2, fence: 2, status: 'completed',
+          started_at: t0, finished_at: new Date(), duration_ms: 150, error: null, http_status: 200,
+          headers_enc: 'v1:AAAA:BBBB:CCCC', signing_secret: 'whsec_leak',
+        },
+        {
+          id: 'exec-1', job_id: job.id, worker_id: 'w1', attempt_number: 1, fence: 1, status: 'lost',
+          started_at: new Date(t0.getTime() - 30_000), finished_at: t0, duration_ms: 30_000,
+          error: 'lease expired (worker lost)', http_status: null,
+        },
+      ]);
+
+      const res = await request(app).get(`/api/jobs/${job.id}`).set(auth);
+      expect(res.status).toBe(200);
+      const ex = res.body.executions;
+      expect(ex.map((e: any) => [e.attempt_number, e.fence, e.status, e.http_status])).toEqual([
+        [1, 1, 'lost', null],
+        [2, 2, 'completed', 200],
+      ]);
+      expect(ex[0].error).toBe('lease expired (worker lost)');
+      const raw = JSON.stringify(res.body);
+      expect(raw).not.toContain('headers_enc');
+      expect(raw).not.toContain('whsec_leak');
+    });
+  });
+
   describe('http jobs on the dashboard path (Task 5.2, Review Focus 3)', () => {
     const url = 'https://hooks.example.com/relay';
 

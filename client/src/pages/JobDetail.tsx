@@ -138,7 +138,9 @@ function httpTone(code: number): string {
 
 /** What the receiver answered: the job result for the attempt that produced it, else the error. */
 function snippetFor(ex: JobExecution, job: Job): { text: string; isResponse: boolean } | null {
-  const body = ex.result?.body ?? (ex.status === 'completed' && ex.attempt_number === job.attempt_count ? job.result?.body : undefined);
+  // Relay keeps only the final response (on the job); earlier attempts have just their error.
+  const isFinal = ex.status === 'completed' && ex.attempt_number === job.attempt_count;
+  const body = isFinal ? job.result?.body : undefined;
   if (typeof body === 'string' && body !== '') return { text: body.slice(0, 2000), isResponse: true };
   return ex.error ? { text: ex.error, isResponse: false } : null;
 }
@@ -168,7 +170,7 @@ function AttemptTimeline({ job }: { job: Job }) {
             {hint && <div className="attempt-hint">{hint}</div>}
             {snippet && (
               <details className="attempt-snippet">
-                <summary>{snippet.isResponse ? 'Response snippet' : 'Error details'}</summary>
+                <summary>{snippet.isResponse ? 'Response (final attempt)' : 'Error'}</summary>
                 <pre className="mono">{snippet.text}</pre>
               </details>
             )}

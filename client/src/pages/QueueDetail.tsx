@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { api } from '../api/client';
+import { api, ApiRequestError, FieldIssue } from '../api/client';
 import { Job, Queue, ScheduledJob, JobStatus } from '../api/types';
 import { JobStatusBadge, relativeTime } from '../components/StatusUI';
 import { Modal } from '../components/Modal';
+import { HttpJobForm, HttpJobRequest } from '../components/HttpJobForm';
+import { QueueSettingsModal } from '../components/QueueSettingsModal';
 
 const STATUS_FILTERS: (JobStatus | 'all')[] = [
   'all', 'queued', 'scheduled', 'claimed', 'running', 'retrying', 'completed', 'failed', 'dead_letter', 'cancelled',
@@ -19,6 +21,7 @@ export function QueueDetailPage() {
   const [scheduledJobs, setScheduledJobs] = useState<ScheduledJob[]>([]);
   const [showCreateJob, setShowCreateJob] = useState(false);
   const [showRecurring, setShowRecurring] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
   const [tab, setTab] = useState<'jobs' | 'recurring'>('jobs');
 
   async function loadQueue() {
@@ -66,11 +69,14 @@ export function QueueDetailPage() {
         <div>
           <h1 className="page-title">{queue.name}</h1>
           <div className="page-subtitle">
-            priority {queue.priority} · concurrency {queue.concurrency_limit} · {queue.strategy ?? 'fixed'} retries
+            priority {queue.priority} · <span title="Jobs running now / concurrency limit">{queue.running_count ?? 0} / {queue.concurrency_limit} running</span>
+            {' '}· {queue.rate_limit ? `${queue.rate_limit.max} per ${queue.rate_limit.per_seconds}s` : 'no rate limit'}
+            {' '}· {queue.default_timeout_seconds ?? 300}s timeout · {queue.strategy ?? 'fixed'} retries
             {queue.is_paused && <span style={{ color: 'var(--warning)', marginLeft: 6 }}>· paused</span>}
           </div>
         </div>
         <div className="row" style={{ flex: 'none', gap: 8 }}>
+          <button className="btn" onClick={() => setShowSettings(true)}>Queue settings</button>
           <button className="btn" onClick={() => setShowRecurring(true)}>+ Recurring job</button>
           <button className="btn btn-primary" onClick={() => setShowCreateJob(true)}>+ New job</button>
         </div>
@@ -202,6 +208,9 @@ export function QueueDetailPage() {
       {showCreateJob && (
         <CreateJobModal queueId={queue.id} onClose={() => setShowCreateJob(false)} onCreated={() => loadJobs(1)} />
       )}
+      {showSettings && (
+        <QueueSettingsModal queue={queue} onClose={() => setShowSettings(false)} onSaved={(q) => { setQueue({ ...queue, ...q }); loadQueue(); }} />
+      )}
       {showRecurring && (
         <CreateRecurringModal queueId={queue.id} onClose={() => setShowRecurring(false)} onCreated={loadRecurring} />
       )}
@@ -210,8 +219,56 @@ export function QueueDetailPage() {
 }
 
 function CreateJobModal({ queueId, onClose, onCreated }: { queueId: string; onClose: () => void; onCreated: () => void }) {
+  const [type, setType] = useState('http');
+  return (
+    <Modal title="New job" onClose={onClose}>
+      <div className="field">
+        <label htmlFor="new-job-type">Job type</label>
+        <select id="new-job-type" value={type} onChange={(e) => setType(e.target.value)}>
+          <option value="http">http (signed HTTP request)</option>
+          <option value="log_message">log_message</option>
+          <option value="sleep">sleep</option>
+          <option value="http_request">http_request (legacy GET)</option>
+          <option value="fail_randomly">fail_randomly (demo retries)</option>
+        </select>
+      </div>
+      {type === 'http' ? (
+        <HttpJobModalBody queueId={queueId} onClose={onClose} onCreated={onCreated} />
+      ) : (
+        <GenericJobBody type={type} queueId={queueId} onClose={onClose} onCreated={onCreated} />
+      )}
+    </Modal>
+  );
+}
+
+function HttpJobModalBody({ queueId, onClose, onCreated }: { queueId: string; onClose: () => void; onCreated: () => void }) {
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [issues, setIssues] = useState<FieldIssue[]>([]);
+
+  async function submit(req: HttpJobRequest) {
+    setError(null);
+    setIssues([]);
+    setSubmitting(true);
+    try {
+      await api.post('/api/jobs', { queue_id: queueId, ...req });
+      onCreated();
+      onClose();
+    } catch (err) {
+      if (err instanceof ApiRequestError && err.details.length > 0) setIssues(err.details);
+      // A 413 names the field in its text: "payload.body exceeds ... bytes".
+      else if (err instanceof ApiRequestError && err.status === 413) setIssues([{ path: 'payload.body', message: err.message }]);
+      else setError(err instanceof Error ? err.message : 'Could not create the job. Try again.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return <HttpJobForm submitting={submitting} serverError={error} serverIssues={issues} onSubmit={submit} onCancel={onClose} />;
+}
+
+function GenericJobBody({ type, queueId, onClose, onCreated }: { type: string; queueId: string; onClose: () => void; onCreated: () => void }) {
   const [timing, setTiming] = useState<'immediate' | 'delayed' | 'scheduled' | 'batch'>('immediate');
-  const [type, setType] = useState('log_message');
   const [payload, setPayload] = useState('{\n  "message": "hello from Relay"\n}');
   const [delaySeconds, setDelaySeconds] = useState(60);
   const [runAt, setRunAt] = useState('');
@@ -255,21 +312,11 @@ function CreateJobModal({ queueId, onClose, onCreated }: { queueId: string; onCl
   }
 
   return (
-    <Modal title="New job" onClose={onClose}>
+    <>
       <div className="pill-toggle" style={{ marginBottom: 16 }}>
         {(['immediate', 'delayed', 'scheduled', 'batch'] as const).map((t) => (
           <button key={t} className={timing === t ? 'active' : ''} onClick={() => setTiming(t)}>{t}</button>
         ))}
-      </div>
-
-      <div className="field">
-        <label>Job type (maps to a worker handler)</label>
-        <select value={type} onChange={(e) => setType(e.target.value)}>
-          <option value="log_message">log_message</option>
-          <option value="sleep">sleep</option>
-          <option value="http_request">http_request</option>
-          <option value="fail_randomly">fail_randomly (demo retries)</option>
-        </select>
       </div>
 
       <div className="field">
@@ -301,10 +348,10 @@ function CreateJobModal({ queueId, onClose, onCreated }: { queueId: string; onCl
       <div className="row spacer-top">
         <button className="btn" onClick={onClose}>Cancel</button>
         <button className="btn btn-primary" onClick={submit} disabled={submitting}>
-          {submitting ? 'Creating…' : 'Create'}
+          {submitting ? 'Creating…' : 'Create job'}
         </button>
       </div>
-    </Modal>
+    </>
   );
 }
 

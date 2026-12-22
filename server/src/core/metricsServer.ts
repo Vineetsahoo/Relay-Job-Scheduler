@@ -15,6 +15,7 @@ import http from 'http';
 import type { AddressInfo } from 'net';
 import type { Db } from 'mongodb';
 import { metricsHandler } from './metrics';
+import { safeError } from './jobLog';
 
 const PROBE_TIMEOUT_MS = 2000;
 
@@ -66,9 +67,15 @@ export function startWorkerMetricsServer(db: Db, opts: WorkerMetricsOptions): Pr
     }
   });
   return new Promise((resolve, reject) => {
-    server.once('error', reject);
+    // Permanent listener: a late server error (after listen) is logged, never an uncaught 'error'
+    // event that would crash the worker. Before listen succeeds it also rejects the start.
+    let listening = false;
+    server.on('error', (err) => {
+      console.error(JSON.stringify({ level: 'error', event: 'metrics_server_error', error: safeError(err) }));
+      if (!listening) reject(err);
+    });
     server.listen(opts.port, opts.host ?? '0.0.0.0', () => {
-      server.off('error', reject);
+      listening = true;
       resolve({
         port: (server.address() as AddressInfo).port,
         close: () =>

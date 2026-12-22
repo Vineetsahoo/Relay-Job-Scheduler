@@ -1,6 +1,6 @@
 import { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { api } from './api/client';
-import { Organization, Project } from './api/types';
+import { CreatedProject, Organization, Project } from './api/types';
 import { useAuth } from './AuthContext';
 
 interface ProjectContextValue {
@@ -8,7 +8,10 @@ interface ProjectContextValue {
   projects: Project[];
   activeProject: Project | null;
   setActiveProjectId: (id: string) => void;
-  createProject: (name: string, organizationId: string) => Promise<void>;
+  /** Resolves with the signing secret, which the API returns only in this response. */
+  createProject: (name: string, organizationId: string) => Promise<string>;
+  /** Merges fields into one project already in state (e.g. after a key is created). */
+  patchProject: (id: string, patch: Partial<Project>) => void;
   refresh: () => Promise<void>;
   loading: boolean;
 }
@@ -53,9 +56,14 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   }
 
   async function createProject(name: string, organizationId: string) {
-    const project = await api.post('/api/projects', { name, organization_id: organizationId });
+    const { signing_secret, ...project }: CreatedProject = await api.post('/api/projects', { name, organization_id: organizationId });
     setProjects((prev) => [project, ...prev]);
     setActiveProjectId(project.id);
+    return signing_secret;
+  }
+
+  function patchProject(id: string, patch: Partial<Project>) {
+    setProjects((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p)));
   }
 
   useEffect(() => {
@@ -67,7 +75,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
 
   return (
     <ProjectContext.Provider
-      value={{ organizations, projects, activeProject, setActiveProjectId, createProject, refresh, loading }}
+      value={{ organizations, projects, activeProject, setActiveProjectId, createProject, patchProject, refresh, loading }}
     >
       {children}
     </ProjectContext.Provider>

@@ -1,4 +1,4 @@
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+export const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
 
 function getToken(): string | null {
   return localStorage.getItem('token');
@@ -7,6 +7,22 @@ function getToken(): string | null {
 export function setToken(token: string | null) {
   if (token) localStorage.setItem('token', token);
   else localStorage.removeItem('token');
+}
+
+export interface FieldIssue {
+  path: string;
+  message: string;
+}
+
+/** An API failure. `details` carries zod field errors from a 400 `Validation failed` response. */
+export class ApiRequestError extends Error {
+  status: number;
+  details: FieldIssue[];
+  constructor(status: number, message: string, details: FieldIssue[] = []) {
+    super(message);
+    this.status = status;
+    this.details = details;
+  }
 }
 
 async function request(path: string, options: RequestInit = {}) {
@@ -25,7 +41,8 @@ async function request(path: string, options: RequestInit = {}) {
   const body = await res.json().catch(() => null);
   if (!res.ok) {
     const message = body?.error || `Request failed with status ${res.status}`;
-    throw new Error(message);
+    const details: FieldIssue[] = Array.isArray(body?.details) ? body.details : [];
+    throw new ApiRequestError(res.status, message, details);
   }
   return body;
 }
@@ -35,4 +52,13 @@ export const api = {
   post: (path: string, data?: any) => request(path, { method: 'POST', body: JSON.stringify(data ?? {}) }),
   patch: (path: string, data?: any) => request(path, { method: 'PATCH', body: JSON.stringify(data ?? {}) }),
   del: (path: string) => request(path, { method: 'DELETE' }),
+
+  /** Owner/admin only. The key is returned once; creating again replaces the previous key. */
+  createApiKey: (projectId: string): Promise<{ key: string; prefix: string }> =>
+    request(`/api/projects/${projectId}/api-key`, { method: 'POST', body: '{}' }),
+  revokeApiKey: (projectId: string): Promise<null> =>
+    request(`/api/projects/${projectId}/api-key`, { method: 'DELETE' }),
+  /** Owner/admin only. The new secret is returned once; the old one keeps working for 24 hours. */
+  rotateSigningSecret: (projectId: string): Promise<{ secret: string }> =>
+    request(`/api/projects/${projectId}/signing-secret/rotate`, { method: 'POST', body: '{}' }),
 };

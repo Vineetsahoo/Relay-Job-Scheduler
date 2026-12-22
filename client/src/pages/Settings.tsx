@@ -1,18 +1,11 @@
-import { useState } from 'react';
 import { useAuth } from '../AuthContext';
 import { useProjects } from '../ProjectContext';
+import { DeveloperAccess } from '../components/DeveloperAccess';
 
 export function SettingsPage() {
   const { user, logout } = useAuth();
-  const { activeProject, projects, organizations } = useProjects();
-  const [copied, setCopied] = useState(false);
-
-  function copyApiKey() {
-    if (!activeProject?.api_key) return;
-    navigator.clipboard.writeText(activeProject.api_key);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  }
+  const { activeProject, projects, organizations, patchProject } = useProjects();
+  const activeRole = organizations.find((o) => o.id === activeProject?.organization_id)?.role;
 
   return (
     <div className="fade-in">
@@ -22,7 +15,7 @@ export function SettingsPage() {
         <h1 className="page-title">Settings</h1>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, alignItems: 'start' }}>
+      <div className="settings-grid">
 
         {/* ── Profile card ── */}
         <div className="panel fade-in">
@@ -91,34 +84,6 @@ export function SettingsPage() {
               </div>
 
               <div className="field">
-                <label>API Key</label>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <input
-                    readOnly
-                    value={activeProject.api_key}
-                    style={{ fontFamily: 'var(--font-mono)', fontSize: 12, opacity: 0.8 }}
-                  />
-                  <button className="btn btn-sm" onClick={copyApiKey} style={{ flexShrink: 0, gap: 5 }}>
-                    {copied ? (
-                      <>
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--success)" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                          <polyline points="20 6 9 17 4 12"/>
-                        </svg>
-                        Copied
-                      </>
-                    ) : (
-                      <>
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                          <rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
-                        </svg>
-                        Copy
-                      </>
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              <div className="field">
                 <label>Created</label>
                 <input
                   readOnly
@@ -133,6 +98,15 @@ export function SettingsPage() {
             </div>
           )}
         </div>
+
+        {/* ── Developer access ── */}
+        {activeProject && (
+          <DeveloperAccess
+            project={activeProject}
+            role={activeRole}
+            onProjectChange={(patch) => patchProject(activeProject.id, patch)}
+          />
+        )}
 
         {/* ── Organizations card ── */}
         <div className="panel fade-in-2">

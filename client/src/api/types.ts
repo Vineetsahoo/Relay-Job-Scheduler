@@ -8,8 +8,19 @@ export interface Project {
   id: string;
   organization_id: string;
   name: string;
-  api_key: string;
+  api_key_prefix: string | null;
+  signing_secret_set: boolean;
   created_at: string;
+}
+
+/** The response to creating a project: the only time the signing secret is returned. */
+export interface CreatedProject extends Project {
+  signing_secret: string;
+}
+
+export interface QueueRateLimit {
+  max: number;
+  per_seconds: number;
 }
 
 export interface Queue {
@@ -18,6 +29,8 @@ export interface Queue {
   name: string;
   priority: number;
   concurrency_limit: number;
+  rate_limit?: QueueRateLimit | null;
+  default_timeout_seconds?: number;
   is_paused: boolean;
   strategy?: string;
   base_delay_seconds?: number;
@@ -55,12 +68,16 @@ export interface Job {
   logs?: JobLog[];
 }
 
+export type ExecutionStatus = 'running' | 'completed' | 'failed' | 'lost' | 'released';
+
 export interface JobExecution {
   id: string;
   job_id: string;
   worker_id: string | null;
   attempt_number: number;
-  status: string;
+  fence?: number;
+  status: ExecutionStatus;
+  http_status?: number | null;
   started_at: string;
   finished_at: string | null;
   duration_ms: number | null;

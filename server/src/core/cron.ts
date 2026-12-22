@@ -4,6 +4,7 @@ import { ScheduledJobDoc } from '../types';
 import { buildJobDoc, resolveJobTimeoutMs, resolveQueueDefaults } from './jobDoc';
 import { insertJob } from './createJobs';
 import { metrics } from './metrics';
+import { jobLog } from './jobLog';
 
 /**
  * Exactly-once cron materialization (spec 6.6, B2, B8, R9).
@@ -156,7 +157,7 @@ export async function materializeDue(db: Db, now: Date = new Date(), limit = 100
       result.errors++;
       cronStats.templateErrors++;
       metrics.templateErrors.inc();
-      console.error(`[cron] template ${t.id} failed`, err);
+      jobLog('template_error', { template_id: t.id, queue_id: t.queue_id, error: err });
     }
   }
   return result;

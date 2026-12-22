@@ -27,6 +27,7 @@ import { config } from '../config';
 import { getDb } from '../db/client';
 import { getHandler } from '../jobs/handlers';
 import { nextTick } from './cron';
+import { DEAD_LETTER_REASONS } from './reasons';
 
 export const registry = new Registry();
 collectDefaultMetrics({ register: registry });
@@ -61,7 +62,7 @@ export function safeLabel(v: unknown): string {
   return s || 'unknown';
 }
 
-const DEAD_REASONS = new Set(['attempts_exhausted', 'non_retryable_status', 'timeout', 'ssrf_blocked', 'invalid_target', 'invalid_payload', 'non_retryable']);
+const DEAD_REASONS: ReadonlySet<string> = new Set(DEAD_LETTER_REASONS);
 export function deadLetterReason(reason: unknown): string {
   return typeof reason === 'string' && DEAD_REASONS.has(reason) ? reason : 'other';
 }

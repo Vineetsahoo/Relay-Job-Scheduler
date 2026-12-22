@@ -907,3 +907,4 @@ textarea:disabled { opacity: 0.5; cursor: not-allowed; }
   background: var(--bg-input); border: 1px solid var(--border); border-radius: var(--r-sm);
   font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere;
 }
+.error-slot { min-height: 22px; }

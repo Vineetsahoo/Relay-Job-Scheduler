@@ -191,12 +191,16 @@ export function HttpJobForm({
       : touched.headers && filledRows.length > MAX_HEADERS
         ? clientErrors.headers
         : null;
-  const renderErr = (f: FieldName) =>
-    err(f) ? (
+  // url and body reserve one line for their message: validating on blur must not shift the
+  // buttons below, or the click that caused the blur lands on empty space.
+  const renderErr = (f: FieldName) => {
+    const node = err(f) ? (
       <div id={id(`${f}-err`)} className="error-text field-error" role="alert">
         {err(f)}
       </div>
     ) : null;
+    return f === 'url' || f === 'body' ? <div className="error-slot">{node}</div> : node;
+  };
 
   return (
     <form ref={formRef} onSubmit={submit} noValidate>

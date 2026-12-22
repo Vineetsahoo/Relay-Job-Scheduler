@@ -137,10 +137,10 @@ function httpTone(code: number): string {
 }
 
 /** What the receiver answered: the job result for the attempt that produced it, else the error. */
-function snippetFor(ex: JobExecution, job: Job): string | null {
+function snippetFor(ex: JobExecution, job: Job): { text: string; isResponse: boolean } | null {
   const body = ex.result?.body ?? (ex.status === 'completed' && ex.attempt_number === job.attempt_count ? job.result?.body : undefined);
-  if (typeof body === 'string' && body !== '') return body.slice(0, 2000);
-  return ex.error;
+  if (typeof body === 'string' && body !== '') return { text: body.slice(0, 2000), isResponse: true };
+  return ex.error ? { text: ex.error, isResponse: false } : null;
 }
 
 function AttemptTimeline({ job }: { job: Job }) {
@@ -168,8 +168,8 @@ function AttemptTimeline({ job }: { job: Job }) {
             {hint && <div className="attempt-hint">{hint}</div>}
             {snippet && (
               <details className="attempt-snippet">
-                <summary>Response snippet</summary>
-                <pre className="mono">{snippet}</pre>
+                <summary>{snippet.isResponse ? 'Response snippet' : 'Error details'}</summary>
+                <pre className="mono">{snippet.text}</pre>
               </details>
             )}
           </li>

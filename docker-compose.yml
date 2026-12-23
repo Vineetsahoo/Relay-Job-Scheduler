@@ -1,0 +1,143 @@
+# Relay on one machine: `cp .env.example .env`, fill the two secrets, `docker compose up -d`.
+# Only the dashboard (nginx, which also proxies /api and /v1 to the api) is published.
+# Bundled MongoDB is the `bundled-mongo` profile, enabled by COMPOSE_PROFILES in .env.
+# For an external MongoDB (Atlas etc.) remove COMPOSE_PROFILES and set MONGODB_URI.
+
+x-relay-env: &relay-env
+  NODE_ENV: production
+  JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (openssl rand -base64 32)}
+  RELAY_ENCRYPTION_KEY: ${RELAY_ENCRYPTION_KEY:?set RELAY_ENCRYPTION_KEY in .env (openssl rand -base64 32)}
+  MONGODB_URI: ${MONGODB_URI:-mongodb://mongo:27017/?replicaSet=rs0}
+  MONGODB_DB: ${MONGODB_DB:-job_scheduler}
+  METRICS_TOKEN: ${METRICS_TOKEN:-}
+  ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-true}
+  RELAY_ALLOWED_HOSTS: ${RELAY_ALLOWED_HOSTS:-}
+  RELAY_ALLOW_PRIVATE_TARGETS: ${RELAY_ALLOW_PRIVATE_TARGETS:-false}
+  TRUST_PROXY: ${TRUST_PROXY:-1}
+  WORKER_METRICS_PORT: ${WORKER_METRICS_PORT:-9464}
+  V1_RATE_LIMIT_PER_SEC: ${V1_RATE_LIMIT_PER_SEC:-50}
+  DASHBOARD_ORIGIN: ${DASHBOARD_ORIGIN:-http://localhost:5173}
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
+  POLL_INTERVAL_MS: ${POLL_INTERVAL_MS:-2000}
+  HEARTBEAT_INTERVAL_MS: ${HEARTBEAT_INTERVAL_MS:-5000}
+
+x-relay-service: &relay-service
+  build: ./server
+  image: relay-server
+  restart: unless-stopped
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  environment: *relay-env
+  # Soft dependency: ignored when the bundled mongo profile is off (external MongoDB).
+  depends_on: &wait-for-mongo
+    mongo:
+      condition: service_healthy
+      required: false
+
+services:
+  mongo:
+    profiles: [bundled-mongo]
+    image: mongo:7.0
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    restart: unless-stopped
+    volumes:
+      - mongo-data:/data/db
+    # Not published to the host. The bundled instance has no authentication: it is reachable only
+    # on the compose network. Use an external, authenticated MongoDB if that is not enough.
+    # Healthy only once this node is PRIMARY; the first probe initiates the replica set.
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - "try { quit(rs.status().myState === 1 ? 0 : 1) } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'mongo:27017'}]}); quit(1) }"
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  migrate:
+    <<: *relay-service
+    command: ["dist/migrate.js"]
+    restart: "no"
+
+  api:
+    <<: *relay-service
+    command: ["dist/index.js"]
+    depends_on:
+      <<: *wait-for-mongo
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  worker:
+    <<: *relay-service
+    command: ["dist/worker.js"]
+    depends_on:
+      <<: *wait-for-mongo
+      migrate:
+        condition: service_completed_successfully
+    # Longer than the worker's 30 s shutdown deadline, so a stop drains instead of SIGKILLing.
+    stop_grace_period: 40s
+    deploy:
+      replicas: ${WORKER_REPLICAS:-2}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:${WORKER_METRICS_PORT:-9464}/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  client:
+    build: ./client
+    image: relay-client
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${CLIENT_PORT:-5173}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # Demo webhook target (profile `demo`): needs the project's signing secret, which exists only
+  # after the first project is created. Put it in .env as RELAY_SIGNING_SECRET, then
+  # `docker compose --profile demo up -d echo-receiver`.
+  echo-receiver:
+    profiles: [demo]
+    build: ./scripts/echo-receiver
+    image: relay-echo-receiver
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      RELAY_SIGNING_SECRET: ${RELAY_SIGNING_SECRET:-}   # the receiver exits with a clear message if empty
+      FAIL_RATE: ${FAIL_RATE:-0.2}
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  mongo-data:

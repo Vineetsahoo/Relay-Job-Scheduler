@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   server:
@@ -69,10 +70,71 @@ jobs:
       - run: npm run lint
       - run: npm run build
 
-  # Added in Task 9.1:
-  # docker:
-  #   needs: [server, client]
-  #   runs-on: ubuntu-latest
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - run: docker compose build
+  docker:
+    needs: [server, client]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create .env with throwaway secrets
+        run: |
+          cp .env.example .env
+          sed -i "s|^JWT_SECRET=.*|JWT_SECRET=$(openssl rand -base64 32)|; s|^RELAY_ENCRYPTION_KEY=.*|RELAY_ENCRYPTION_KEY=$(openssl rand -base64 32)|" .env
+      - run: docker compose --profile demo config -q
+      - run: docker compose --profile demo build
+      # up, register, project, key, queue, echo receiver (FAIL_RATE=0), job -> completed within 60 s,
+      # then `down -v`. On failure the script prints `compose ps` and the logs before tearing down.
+      - run: ./scripts/smoke.sh
+
+  # Manual only: kill -9 workers under load and assert the delivery guarantees (Task 9.2).
+  chaos:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start MongoDB 7.0 (replica set)
+        run: |
+          docker run -d --name mongo -p 27017:27017 mongo:7.0 --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do
+            if docker exec mongo mongosh --quiet --eval \
+              'try { rs.status().ok } catch (e) { rs.initiate({_id: "rs0", members: [{_id: 0, host: "localhost:27017"}]}).ok }' \
+              | grep -q 1; then exit 0; fi
+            sleep 1
+          done
+          docker logs mongo; exit 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build and migrate the server
+        working-directory: server
+        env:
+          MONGODB_URI: mongodb://localhost:27017/?replicaSet=rs0&directConnection=true
+        run: |
+          npm ci
+          npm run build
+          RELAY_ENCRYPTION_KEY=$(openssl rand -base64 32); export RELAY_ENCRYPTION_KEY
+          echo "RELAY_ENCRYPTION_KEY=$RELAY_ENCRYPTION_KEY" >> "$GITHUB_ENV"
+          echo "JWT_SECRET=$(openssl rand -base64 32)" >> "$GITHUB_ENV"
+          node dist/migrate.js
+      - name: Start the API
+        working-directory: server
+        env:
+          MONGODB_URI: mongodb://localhost:27017/?replicaSet=rs0&directConnection=true
+          RELAY_ALLOW_PRIVATE_TARGETS: 'true'
+        run: |
+          nohup node dist/index.js > ../api.log 2>&1 &
+          for i in $(seq 1 30); do curl -fsS localhost:4000/health && exit 0; sleep 1; done
+          cat ../api.log; exit 1
+      - name: Chaos run
+        working-directory: scripts
+        env:
+          MONGODB_URI: mongodb://localhost:27017/?replicaSet=rs0&directConnection=true
+        run: |
+          npm ci
+          npx ts-node chaos.ts --jobs 2000 --workers 3 --kill-every 5s | tee ../chaos-summary.txt
+      - name: Show summary
+        if: always()
+        run: |
+          cat chaos-summary.txt >> "$GITHUB_STEP_SUMMARY" || true
+          tail -50 api.log || true

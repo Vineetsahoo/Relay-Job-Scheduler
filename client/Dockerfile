@@ -8,6 +8,8 @@ COPY . .
 RUN npm run build
 
 FROM nginxinc/nginx-unprivileged:1.27-alpine
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+# Rendered at start by the image's envsubst templates (only TRUSTED_PROXY_* variables are substituted).
+ENV NGINX_ENVSUBST_FILTER=^TRUSTED_PROXY_ TRUSTED_PROXY_CIDR=127.0.0.1/32
+COPY nginx.conf.template /etc/nginx/templates/default.conf.template
 COPY --from=build /app/dist /usr/share/nginx/html
 EXPOSE 8080

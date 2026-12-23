@@ -15,7 +15,7 @@ const good: Summary = {
   slotDriftMissing: false, allowNoReaps: false,
   total: 10, completed: 9, deadLettered: 1, lost: 0, nonTerminal: 0, workersKilled: 6, duplicateDeliveries: 2,
   totalAttempts: 15, latenciesMs: [1000, 2000, 3000, 4000, 10000], runningCountViolations: 0, slotDrift: 0,
-  elapsedMs: 42000, timedOut: false,
+  elapsedMs: 42000, settleMs: 1500, timedOut: false,
 };
 
 describe('percentile', () => {

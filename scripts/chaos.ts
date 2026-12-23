@@ -9,7 +9,8 @@
  * METRICS_TOKEN (if the API has one; otherwise /metrics must be reachable from loopback).
  * It registers its own user (or logs in when CHAOS_EMAIL/CHAOS_PASSWORD already exist).
  * Flags: --jobs N, --workers N, --kill-every 5s, --latency 20-120 (receiver delay, ms),
- * --allow-no-reaps (skip the check that the reaper recovered at least one killed attempt).
+ * --settle-seconds 120 (how long live workers may take to repair slots before the running_count
+ * and drift checks), --allow-no-reaps (skip the check that the reaper recovered at least one killed attempt).
  * Exits non-zero if any assertion fails.
  */
 import { fork, ChildProcess } from 'child_process';
@@ -39,6 +40,10 @@ if (!Number.isInteger(JOBS) || JOBS < 1) {
 }
 const KILL_EVERY_GIVEN = process.argv.includes('--kill-every');
 const ALLOW_NO_REAPS = process.argv.includes('--allow-no-reaps');
+// Time the live workers get to repair leaked slots after the last job is terminal: the reaper runs
+// every 10 s, a provisional reservation of a dead worker is repaired after 60 s (reservation) and
+// 30 s (heartbeat), and a counter/document divergence after 30 s. 120 s covers all of them.
+const SETTLE_MS = Number(arg('settle-seconds', '120')) * 1000;
 const [LAT_MIN, LAT_MAX] = arg('latency', '20-120').split('-').map(Number);
 const WORKERS = Number(arg('workers', '3'));
 const KILL_EVERY_MS = parseDuration(arg('kill-every', '5s'));
@@ -171,7 +176,36 @@ async function main() {
     await new Promise((r) => setTimeout(r, 500));
   }
 
-  // Let the reaper settle running_count if the last worker was just killed, then stop everything.
+  // Settle: the workers keep running (their reaper repairs slots) but nothing is killed any more.
+  // Wait until every queue is at running_count 0 and the drift metric reads 0, up to SETTLE_MS.
+  const scrapeDrift = async (retries: number): Promise<number | null> => {
+    for (let attempt = 1; attempt <= retries; attempt++) {
+      try {
+        const res = await fetch(`${API}/metrics`, { headers: process.env.METRICS_TOKEN ? { Authorization: `Bearer ${process.env.METRICS_TOKEN}` } : {} });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const v = parseSlotDrift(await res.text());
+        if (v === null) throw new Error('relay_slot_drift not in the scrape');
+        return v;
+      } catch (err) {
+        console.error(`metrics scrape ${attempt}/${retries} failed: ${(err as Error).message}`);
+        if (attempt < retries) await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+    return null;
+  };
+  const settleStart = Date.now();
+  let slotDrift: number | null = null;
+  let queues: any[] = [];
+  while (true) {
+    queues = await db.collection('queues').find({ id: s.queueId }).toArray();
+    slotDrift = await scrapeDrift(1);
+    const clean = queues.every((q) => (q.running_count ?? 0) === 0) && slotDrift === 0;
+    if (clean || Date.now() - settleStart >= SETTLE_MS) break;
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  const settleMs = Date.now() - settleStart;
+  if (slotDrift === null) slotDrift = await scrapeDrift(5);
+  console.log(`settled in ${(settleMs / 1000).toFixed(1)} s (window ${SETTLE_MS / 1000} s)`);
   for (const c of slots) c?.kill('SIGTERM');
   await new Promise((r) => setTimeout(r, 1000));
 
@@ -180,19 +214,6 @@ async function main() {
   const byId = new Map(docs.map((d) => [d.id as string, d]));
   const lost = ids.filter((id) => !byId.has(id)).length;
   const completed = docs.filter((d) => d.status === 'completed');
-  const queues = await db.collection('queues').find({ id: s.queueId }).toArray();
-  let slotDrift: number | null = null;
-  for (let attempt = 1; attempt <= 5 && slotDrift === null; attempt++) {
-    try {
-      const res = await fetch(`${API}/metrics`, { headers: process.env.METRICS_TOKEN ? { Authorization: `Bearer ${process.env.METRICS_TOKEN}` } : {} });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      slotDrift = parseSlotDrift(await res.text());
-      if (slotDrift === null) throw new Error('relay_slot_drift not in the scrape');
-    } catch (err) {
-      console.error(`metrics scrape ${attempt}/5 failed: ${(err as Error).message}`);
-      await new Promise((r) => setTimeout(r, 1000));
-    }
-  }
   const execs = await db.collection('job_executions').aggregate([
     { $match: { job_id: { $in: ids } } },
     { $group: { _id: null, lost: { $sum: { $cond: [{ $eq: ['$status', 'lost'] }, 1, 0] } } } },
@@ -218,6 +239,7 @@ async function main() {
     retriedJobs,
     allowNoReaps: ALLOW_NO_REAPS,
     elapsedMs: Date.now() - t0,
+    settleMs,
     timedOut,
   };
   console.log('\n' + formatSummary(summary));

@@ -68,6 +68,8 @@ export interface Summary {
   runningCountViolations: number;
   slotDrift: number;
   elapsedMs: number;
+  /** How long running_count and drift took to reach 0 after the last job was terminal. */
+  settleMs: number;
   timedOut: boolean;
   /** `completed` in the DB although the receiver never answered 2xx for it. */
   completedWithoutAck: number;
@@ -118,6 +120,7 @@ export function formatSummary(s: Summary): string {
     ['duplicate deliveries (jobs acked >1x)', String(s.duplicateDeliveries)],
     ['create->complete p50', fmtMs(percentile(s.latenciesMs, 50))],
     ['create->complete p95', fmtMs(percentile(s.latenciesMs, 95))],
+    ['settle (slot repair)', fmtMs(s.settleMs)],
     ['elapsed', fmtMs(s.elapsedMs)],
   ];
   const w = Math.max(...rows.map((r) => r[0].length));

@@ -1,0 +1,23 @@
+# Development override: `docker compose -f docker-compose.yml -f docker-compose.dev.yml up`.
+# Runs the TypeScript source with ts-node-dev (source mounted), and allows private webhook targets.
+x-dev: &dev
+  build:
+    context: ./server
+    target: build
+  read_only: false
+  entrypoint: ["node_modules/.bin/ts-node-dev", "--respawn", "--transpile-only"]
+  volumes:
+    - ./server/src:/app/src
+  environment:
+    RELAY_ALLOW_PRIVATE_TARGETS: "true"
+
+services:
+  migrate:
+    <<: *dev
+    command: ["src/migrate.ts"]
+  api:
+    <<: *dev
+    command: ["src/index.ts"]
+  worker:
+    <<: *dev
+    command: ["src/worker.ts"]

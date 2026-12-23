@@ -130,7 +130,10 @@ jobs:
         working-directory: scripts
         env:
           MONGODB_URI: mongodb://localhost:27017/?replicaSet=rs0&directConnection=true
+        shell: bash
         run: |
+          # Without pipefail, `| tee` would hide chaos.ts's exit code and a FAILed run would pass.
+          set -eo pipefail
           npm ci
           npx ts-node chaos.ts --jobs 2000 --workers 3 --kill-every 5s | tee ../chaos-summary.txt
       - name: Show summary
@@ -138,3 +141,12 @@ jobs:
         run: |
           cat chaos-summary.txt >> "$GITHUB_STEP_SUMMARY" || true
           tail -50 api.log || true
+      - name: Upload chaos summary and API log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-summary
+          path: |
+            chaos-summary.txt
+            api.log
+          if-no-files-found: warn

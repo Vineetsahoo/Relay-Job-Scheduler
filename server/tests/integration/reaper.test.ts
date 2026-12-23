@@ -6,7 +6,7 @@ import { reserveSlot } from '../../src/core/slots';
 import { claimJob } from '../../src/core/claim';
 import { finishAttempt } from '../../src/core/attempt';
 import { renewLease } from '../../src/core/lease';
-import { reapExpiredLeases, repairSlots } from '../../src/core/reaper';
+import { reapExpiredLeases, repairSlots, reconcileSlotCounters } from '../../src/core/reaper';
 
 const RETRY = { strategy: 'fixed', base_delay_seconds: 10, max_delay_seconds: 100, max_attempts: 3 };
 
@@ -204,6 +204,60 @@ describe('reaper', () => {
       expect(await repairSlots(db)).toEqual({ orphanedReleased: 0, deadWorkerReleased: 2 });
       expect(await runningCount(queue.id)).toBe(2);
       expect(await db.collection('queue_slot_reservations').countDocuments()).toBe(2);
+    });
+  });
+
+  describe('reconcileSlotCounters (worker killed between the counter and the reservation document)', () => {
+    const age = (queueId: string) =>
+      db.collection('slot_audits').updateOne({ _id: queueId as any }, { $set: { at: new Date(Date.now() - 120_000) } });
+
+    it('kill after the counter increment, before the reservation insert: corrected only after the divergence persists', async () => {
+      const queue = await newQueue();
+      await db.collection('queues').updateOne({ id: queue.id }, { $inc: { running_count: 1 } }); // reserveSlot step 1 only
+      expect(await repairSlots(db)).toEqual({ orphanedReleased: 0, deadWorkerReleased: 0 }); // invisible to repair
+      expect(await reconcileSlotCounters(db)).toBe(0); // first sighting: only recorded
+      expect(await runningCount(queue.id)).toBe(1);
+      expect(await reconcileSlotCounters(db)).toBe(0); // not old enough yet
+      await age(queue.id);
+      expect(await reconcileSlotCounters(db)).toBe(1);
+      expect(await runningCount(queue.id)).toBe(0);
+      expect(await db.collection('slot_audits').countDocuments({})).toBe(0);
+    });
+
+    it('kill after the reservation delete, before the decrement', async () => {
+      const queue = await newQueue();
+      const { job, claimed } = await claimOne(queue);
+      // finishAttempt's job update applied and the document was deleted, the decrement never ran.
+      await db.collection('jobs').updateOne({ id: job.id }, { $set: { status: 'completed' } });
+      await db.collection('queue_slot_reservations').deleteOne({ id: claimed.reservation_id });
+      expect(await runningCount(queue.id)).toBe(1);
+      await reconcileSlotCounters(db);
+      await age(queue.id);
+      expect(await reconcileSlotCounters(db)).toBe(1);
+      expect(await runningCount(queue.id)).toBe(0);
+    });
+
+    it('never touches a consistent queue, even with a stale audit left behind', async () => {
+      const queue = await newQueue();
+      await claimOne(queue);
+      await db.collection('slot_audits').insertOne({ _id: queue.id as any, running_count: 1, docs: 0, at: new Date(0) });
+      expect(await reconcileSlotCounters(db)).toBe(0);
+      expect(await runningCount(queue.id)).toBe(1);
+      expect(await db.collection('slot_audits').countDocuments({})).toBe(0);
+    });
+
+    it('restarts the clock when the divergence changed, and does not apply a stale observation', async () => {
+      const queue = await newQueue();
+      await db.collection('queues').updateOne({ id: queue.id }, { $inc: { running_count: 1 } });
+      await reconcileSlotCounters(db);
+      await age(queue.id);
+      // A real reserve lands meanwhile: counter and document both move, the excess stays 1 but the pair changed.
+      const reservation = await makeJob(db, queue.id, { run_at: new Date(Date.now() - 1000) });
+      expect(reservation).toBeTruthy();
+      const r = await reserveSlot(db, queue.id, 'w1');
+      expect(r).not.toBeNull();
+      expect(await reconcileSlotCounters(db)).toBe(0);
+      expect(await runningCount(queue.id)).toBe(2);
     });
   });
 });

@@ -19,11 +19,22 @@ import { metrics } from './metrics';
  * older than 30 s or whose worker doc is gone. Every release is
  * delete-then-decrement-only-if-deleted, so repairs are idempotent. Both
  * staleness tests use $$NOW; worker clocks are never compared.
+ *
+ * reconcileSlotCounters fixes the one leak the per-reservation repairs cannot see: the counter and
+ * the reservation document are separate writes, so a worker killed between them leaves
+ * `running_count` above the number of reservation documents with nothing pointing at it (killed
+ * after the counter increment but before the document insert, or after the document delete but
+ * before the decrement). A queue whose counter exceeds its reservation count is only SUSPECT, since
+ * that is also what a healthy worker looks like for a millisecond. The suspicion is recorded in
+ * `slot_audits` (DB clock); only when the identical divergence is still there RECONCILE_PERSIST_MS
+ * later is the counter lowered, by a compare-and-set on the counter value, so a concurrent
+ * reserve or release makes the correction a no-op instead of a wrong one.
  */
 
 const RESERVATION_STALE_MS = 60_000;
 const HEARTBEAT_STALE_MS = 30_000;
 const REPAIR_BATCH = 500;
+export const RECONCILE_PERSIST_MS = 30_000;
 
 export async function reapExpiredLeases(db: Db, limit = 100): Promise<number> {
   const expired = await db
@@ -113,4 +124,51 @@ export async function repairSlots(db: Db): Promise<{ orphanedReleased: number; d
     }
   }
   return { orphanedReleased, deadWorkerReleased };
+}
+
+/**
+ * Lowers running_count to the number of reservation documents when that excess has been observed
+ * unchanged for RECONCILE_PERSIST_MS. Returns the total correction applied. Idempotent and safe to
+ * run on every worker at once (the compare-and-set lets exactly one of them apply it).
+ */
+export async function reconcileSlotCounters(db: Db): Promise<number> {
+  const queues = db.collection('queues');
+  const reservations = db.collection('queue_slot_reservations');
+  const audits = db.collection<{ _id: string; running_count: number; docs: number; at: Date }>('slot_audits');
+  let corrected = 0;
+
+  const suspects = new Set<string>();
+  for (const q of await queues.find({}, { projection: { id: 1, running_count: 1 } }).limit(5000).toArray()) {
+    if ((q.running_count ?? 0) > 0) suspects.add(q.id as string);
+  }
+  const audited = (await audits.find({}, { projection: { _id: 1 } }).limit(5000).toArray()).map((a) => a._id);
+  for (const id of audited) suspects.add(id);
+
+  for (const queueId of suspects) {
+    const q = await queues.findOne({ id: queueId }, { projection: { running_count: 1 } });
+    const counter = (q?.running_count as number | undefined) ?? 0;
+    const docs = await reservations.countDocuments({ queue_id: queueId });
+    const excess = counter - docs;
+    if (!q || excess <= 0) {
+      await audits.deleteOne({ _id: queueId });
+      continue;
+    }
+    const audit = await audits.findOne({ _id: queueId });
+    if (!audit || audit.running_count !== counter || audit.docs !== docs) {
+      // First sighting, or the divergence changed: (re)start the clock.
+      await audits.updateOne({ _id: queueId }, [{ $set: { running_count: { $literal: counter }, docs: { $literal: docs }, at: '$$NOW' } }], { upsert: true });
+      continue;
+    }
+    const old = await audits.findOne({ _id: queueId, $expr: { $lt: ['$at', { $subtract: ['$$NOW', RECONCILE_PERSIST_MS] }] } });
+    if (!old) continue;
+    // The reservation count is read again right before the compare-and-set.
+    if ((await reservations.countDocuments({ queue_id: queueId })) !== docs) continue;
+    const res = await queues.updateOne({ id: queueId, running_count: counter }, { $inc: { running_count: -excess } });
+    if (res.modifiedCount === 1) {
+      corrected += excess;
+      await audits.deleteOne({ _id: queueId });
+      console.warn(JSON.stringify({ level: 'warn', event: 'slot_counter_reconciled', queue_id: queueId, excess }));
+    }
+  }
+  return corrected;
 }

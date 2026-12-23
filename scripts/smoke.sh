@@ -9,6 +9,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# A dedicated project name: `down -v` below can then never touch a real stack's volumes.
+export COMPOSE_PROJECT_NAME=relay-smoke
+# The demo echo receiver is an internal host; the SSRF guard must be told it is allowed.
+export RELAY_ALLOWED_HOSTS=echo-receiver
+
 PORT="${CLIENT_PORT:-5173}"
 BASE="http://localhost:${PORT}"
 TMP_ENV_CREATED=0

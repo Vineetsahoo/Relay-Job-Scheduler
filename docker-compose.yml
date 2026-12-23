@@ -102,7 +102,10 @@ services:
     restart: unless-stopped
     init: true
     read_only: true
-    tmpfs: [/tmp]
+    # /etc/nginx/conf.d receives the rendered nginx.conf.template at start.
+    tmpfs: [/tmp, /etc/nginx/conf.d]
+    environment:
+      TRUSTED_PROXY_CIDR: ${TRUSTED_PROXY_CIDR:-127.0.0.1/32}
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     depends_on:

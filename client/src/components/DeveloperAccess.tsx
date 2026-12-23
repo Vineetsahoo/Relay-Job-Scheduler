@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, API_URL, ApiRequestError } from '../api/client';
+import { api, PUBLIC_API_URL, ApiRequestError } from '../api/client';
 import { Project, Queue } from '../api/types';
 import { Modal } from './Modal';
 import { SecretField } from './SecretField';
@@ -10,7 +10,7 @@ const ADMIN_ROLES = ['owner', 'admin'];
 
 function quickstartCurl(queueName: string): string {
   return [
-    `curl -X POST ${API_URL}/v1/queues/${encodeURIComponent(queueName)}/jobs \\`,
+    `curl -X POST ${PUBLIC_API_URL}/v1/queues/${encodeURIComponent(queueName)}/jobs \\`,
     `  -H "Authorization: Bearer $RELAY_API_KEY" \\`,
     `  -H "Content-Type: application/json" \\`,
     `  -H "Idempotency-Key: order-1042" \\`,

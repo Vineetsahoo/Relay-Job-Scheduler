@@ -1,4 +1,9 @@
-export const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+// Dev server: the API on :4000. Production build: same origin (nginx proxies /api and /v1), so no
+// rebuild per environment. VITE_API_URL overrides both.
+export const API_URL: string =
+  import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:4000' : '');
+/** Absolute base for snippets shown to the user (API_URL may be empty = same origin). */
+export const PUBLIC_API_URL: string = API_URL || window.location.origin;
 
 function getToken(): string | null {
   return localStorage.getItem('token');

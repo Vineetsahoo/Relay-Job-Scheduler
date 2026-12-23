@@ -54,6 +54,8 @@ export function countDuplicates(accepted: Map<string, number>): number {
 }
 
 export interface Summary {
+  /** Jobs the run was asked to create (--jobs) and the number the API actually acknowledged. */
+  requestedJobs: number;
   total: number;
   completed: number;
   deadLettered: number;
@@ -67,7 +69,19 @@ export interface Summary {
   slotDrift: number;
   elapsedMs: number;
   timedOut: boolean;
+  /** `completed` in the DB although the receiver never answered 2xx for it. */
+  completedWithoutAck: number;
+  /** Kill interval in ms when --kill-every was given (0 = none) and the kills performed. */
+  killIntervalMs: number;
+  /** Executions the reaper closed as `lost`, and jobs that needed more than one attempt. */
+  lostExecutions: number;
+  retriedJobs: number;
+  /** relay_slot_drift was absent from /metrics (or the scrape failed): the check cannot pass. */
+  slotDriftMissing: boolean;
+  allowNoReaps: boolean;
 }
+
+export const REAP_CHECK_MIN_KILLS = 5;
 
 export interface Assertion {
   name: string;
@@ -76,11 +90,17 @@ export interface Assertion {
 }
 
 export function evaluate(s: Summary): Assertion[] {
+  const killsExpected = s.killIntervalMs > 0 && s.elapsedMs > s.killIntervalMs;
+  const reapCheckApplies = s.workersKilled > REAP_CHECK_MIN_KILLS && !s.allowNoReaps;
   return [
+    { name: 'job count matches --jobs', ok: s.requestedJobs >= 1 && s.total === s.requestedJobs, detail: `created ${s.total} of ${s.requestedJobs}` },
     { name: 'every job completed or dead_letter', ok: s.completed + s.deadLettered === s.total && !s.timedOut, detail: `${s.completed + s.deadLettered}/${s.total} terminal${s.timedOut ? ' (timed out)' : ''}` },
     { name: '0 jobs lost', ok: s.lost === 0 && s.nonTerminal === 0, detail: `${s.lost} missing, ${s.nonTerminal} stuck` },
+    { name: 'every completed job was acked by the receiver', ok: s.completedWithoutAck === 0, detail: `${s.completedWithoutAck} completed without a 2xx at the receiver` },
     { name: 'every queue running_count === 0', ok: s.runningCountViolations === 0, detail: `${s.runningCountViolations} queue(s) non-zero` },
-    { name: 'relay_slot_drift === 0', ok: s.slotDrift === 0, detail: `drift ${s.slotDrift}` },
+    { name: 'relay_slot_drift === 0', ok: !s.slotDriftMissing && s.slotDrift === 0, detail: s.slotDriftMissing ? 'metric missing from scrape' : `drift ${s.slotDrift}` },
+    { name: 'workers were killed', ok: !killsExpected || s.workersKilled > 0, detail: `${s.workersKilled} kills${killsExpected ? '' : ' (run shorter than one interval, not required)'}` },
+    { name: 'reaper recovered killed attempts', ok: !reapCheckApplies || s.lostExecutions > 0, detail: `${s.lostExecutions} lost executions after ${s.workersKilled} kills${s.allowNoReaps ? ' (skipped: --allow-no-reaps)' : ''}` },
   ];
 }
 
@@ -92,6 +112,8 @@ export function formatSummary(s: Summary): string {
     ['completed', String(s.completed)],
     ['dead-lettered', String(s.deadLettered)],
     ['workers killed', String(s.workersKilled)],
+    ['jobs with >1 attempt', String(s.retriedJobs)],
+    ['lost executions (reaped)', String(s.lostExecutions)],
     ['deliveries (all attempts)', String(s.totalAttempts)],
     ['duplicate deliveries (jobs acked >1x)', String(s.duplicateDeliveries)],
     ['create->complete p50', fmtMs(percentile(s.latenciesMs, 50))],
@@ -105,12 +127,23 @@ export function formatSummary(s: Summary): string {
   return [sep, ...lines, sep, '', ...checks].join('\n');
 }
 
-/** Sums |value| of every `relay_slot_drift{...}` sample in a Prometheus text exposition. */
-export function parseSlotDrift(metricsText: string): number {
+/** Sums |value| of every `relay_slot_drift{...}` sample; null if the metric has no sample at all. */
+export function parseSlotDrift(metricsText: string): number | null {
   let total = 0;
+  let seen = false;
   for (const line of metricsText.split('\n')) {
     const m = /^relay_slot_drift(?:\{[^}]*\})?\s+(-?[\d.eE+-]+)/.exec(line);
-    if (m) total += Math.abs(Number(m[1]));
+    if (m) {
+      seen = true;
+      total += Math.abs(Number(m[1]));
+    }
   }
-  return total;
+  return seen ? total : null;
+}
+
+/** Completed job ids that the receiver never acknowledged with a 2xx. */
+export function completedWithoutAck(completedIds: string[], accepted: Map<string, number>): number {
+  let n = 0;
+  for (const id of completedIds) if (!accepted.get(id)) n++;
+  return n;
 }

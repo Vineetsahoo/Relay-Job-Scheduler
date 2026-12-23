@@ -16,6 +16,8 @@ export interface ReceiverOptions {
   /** Called once per delivery, after the status is decided. Default: one JSON line on stdout. */
   onDelivery?: (d: Delivery) => void;
   random?: () => number;
+  /** Uniform random response delay in ms [min, max]; default none. Lets a chaos test kill in-flight attempts. */
+  latencyMs?: [number, number];
 }
 
 const MAX_BODY = 1024 * 1024;
@@ -56,9 +58,13 @@ export function createEchoServer(opts: ReceiverOptions): http.Server {
         status,
         bytes: size,
       });
-      res.statusCode = status;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ ok: status === 200 }));
+      const [lo, hi] = opts.latencyMs ?? [0, 0];
+      const delay = hi > lo ? lo + rand() * (hi - lo) : lo;
+      setTimeout(() => {
+        res.statusCode = status;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ ok: status === 200 }));
+      }, delay);
     });
   });
 }

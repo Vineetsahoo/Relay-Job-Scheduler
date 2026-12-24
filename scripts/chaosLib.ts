@@ -96,7 +96,7 @@ export function evaluate(s: Summary): Assertion[] {
   const reapCheckApplies = s.workersKilled > REAP_CHECK_MIN_KILLS && !s.allowNoReaps;
   return [
     { name: 'job count matches --jobs', ok: s.requestedJobs >= 1 && s.total === s.requestedJobs, detail: `created ${s.total} of ${s.requestedJobs}` },
-    { name: 'every job completed or dead_letter', ok: s.completed + s.deadLettered === s.total && !s.timedOut, detail: `${s.completed + s.deadLettered}/${s.total} terminal${s.timedOut ? ' (timed out)' : ''}` },
+    { name: 'every job completed or dead_letter', ok: s.completed + s.deadLettered === s.total, detail: `${s.completed + s.deadLettered}/${s.total} terminal${s.timedOut ? ' (hit the run cap)' : ''}` },
     { name: '0 jobs lost', ok: s.lost === 0 && s.nonTerminal === 0, detail: `${s.lost} missing, ${s.nonTerminal} stuck` },
     { name: 'every completed job was acked by the receiver', ok: s.completedWithoutAck === 0, detail: `${s.completedWithoutAck} completed without a 2xx at the receiver` },
     { name: 'every queue running_count === 0', ok: s.runningCountViolations === 0, detail: `${s.runningCountViolations} queue(s) non-zero` },

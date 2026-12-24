@@ -90,7 +90,7 @@ jobs:
   chaos:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40  # 20 min run cap + 4 min settle + build and setup
     steps:
       - uses: actions/checkout@v4
       - name: Start MongoDB 7.0 (replica set)

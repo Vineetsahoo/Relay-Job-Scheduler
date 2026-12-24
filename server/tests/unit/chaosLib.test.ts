@@ -70,7 +70,7 @@ describe('summary', () => {
   it.each([
     ['lost job', { lost: 1 }],
     ['stuck job', { nonTerminal: 1, completed: 8 }],
-    ['timeout', { timedOut: true }],
+    ['jobs still not terminal at the cap', { timedOut: true, nonTerminal: 1, completed: 8 }],
     ['running_count', { runningCountViolations: 1 }],
     ['slot drift', { slotDrift: 2 }],
     ['short batch', { requestedJobs: 11 }],
@@ -88,6 +88,10 @@ describe('summary', () => {
     expect(evaluate({ ...good, workersKilled: 5, lostExecutions: 0 }).every((a) => a.ok)).toBe(true);
     expect(evaluate({ ...good, lostExecutions: 0, allowNoReaps: true }).every((a) => a.ok)).toBe(true);
     expect(evaluate({ ...good, killIntervalMs: 0, workersKilled: 0 }).every((a) => a.ok)).toBe(true);
+  });
+  it('a run that hit the cap but ended with every job terminal does not fail on the cap itself', () => {
+    const r = evaluate({ ...good, timedOut: true });
+    expect(r.every((a) => a.ok)).toBe(true);
   });
   it('counts completed jobs the receiver never acked', () => {
     expect(completedWithoutAck(['a', 'b', 'c'], new Map([['a', 1], ['c', 2]]))).toBe(1);

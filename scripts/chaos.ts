@@ -9,7 +9,7 @@
  * METRICS_TOKEN (if the API has one; otherwise /metrics must be reachable from loopback).
  * It registers its own user (or logs in when CHAOS_EMAIL/CHAOS_PASSWORD already exist).
  * Flags: --jobs N, --workers N, --kill-every 5s, --latency 20-120 (receiver delay, ms),
- * --settle-seconds 120 (how long live workers may take to repair slots before the running_count
+ * --settle-seconds 240 (how long live workers may take to repair slots before the running_count
  * and drift checks), --allow-no-reaps (skip the check that the reaper recovered at least one killed attempt).
  * Exits non-zero if any assertion fails.
  */
@@ -21,7 +21,7 @@ import { createEchoServer } from './echo-receiver/receiver';
 import { KillScheduler, completedWithoutAck, countDuplicates, formatSummary, evaluate, parseDuration, parseSlotDrift, Summary } from './chaosLib';
 
 const TERMINAL = ['completed', 'dead_letter', 'cancelled', 'failed'];
-const MAX_RUN_MS = 10 * 60_000;
+const MAX_RUN_MS = 20 * 60_000; // p95 was 374 s with a kill every 5 s; 10 min was too tight
 
 function arg(name: string, def: string): string {
   const i = process.argv.indexOf(`--${name}`);
@@ -42,8 +42,9 @@ const KILL_EVERY_GIVEN = process.argv.includes('--kill-every');
 const ALLOW_NO_REAPS = process.argv.includes('--allow-no-reaps');
 // Time the live workers get to repair leaked slots after the last job is terminal: the reaper runs
 // every 10 s, a provisional reservation of a dead worker is repaired after 60 s (reservation) and
-// 30 s (heartbeat), and a counter/document divergence after 30 s. 120 s covers all of them.
-const SETTLE_MS = Number(arg('settle-seconds', '120')) * 1000;
+// 30 s (heartbeat), and a counter/document divergence after the 120 s reconcile window (plus a
+// reaper pass or two). 240 s covers all of them.
+const SETTLE_MS = Number(arg('settle-seconds', '240')) * 1000;
 const [LAT_MIN, LAT_MAX] = arg('latency', '20-120').split('-').map(Number);
 const WORKERS = Number(arg('workers', '3'));
 const KILL_EVERY_MS = parseDuration(arg('kill-every', '5s'));

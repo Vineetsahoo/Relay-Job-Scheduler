@@ -6,7 +6,7 @@ import { reserveSlot } from '../../src/core/slots';
 import { claimJob } from '../../src/core/claim';
 import { finishAttempt } from '../../src/core/attempt';
 import { renewLease } from '../../src/core/lease';
-import { reapExpiredLeases, repairSlots } from '../../src/core/reaper';
+import { reapExpiredLeases, repairSlots, reconcileSlotCounters } from '../../src/core/reaper';
 
 const RETRY = { strategy: 'fixed', base_delay_seconds: 10, max_delay_seconds: 100, max_attempts: 3 };
 
@@ -204,6 +204,101 @@ describe('reaper', () => {
       expect(await repairSlots(db)).toEqual({ orphanedReleased: 0, deadWorkerReleased: 2 });
       expect(await runningCount(queue.id)).toBe(2);
       expect(await db.collection('queue_slot_reservations').countDocuments()).toBe(2);
+    });
+  });
+
+  describe('reconcileSlotCounters (worker killed between the counter and the reservation document)', () => {
+    const SEC = 1000;
+    /** Rewrites the audit clock: first_seen/last_seen relative to now, in ms ago. */
+    const setAudit = (queueId: string, firstAgoMs: number, lastAgoMs = 0) =>
+      db.collection('slot_audits').updateOne(
+        { _id: queueId as any },
+        { $set: { first_seen: new Date(Date.now() - firstAgoMs), last_seen: new Date(Date.now() - lastAgoMs) } }
+      );
+    const reservationCount = (qid: string) => db.collection('queue_slot_reservations').countDocuments({ queue_id: qid });
+
+    it('kill after the counter increment, before the reservation insert: corrected only after the divergence persisted', async () => {
+      const queue = await newQueue();
+      await db.collection('queues').updateOne({ id: queue.id }, { $inc: { running_count: 1 } }); // reserveSlot step 1 only
+      expect(await repairSlots(db)).toEqual({ orphanedReleased: 0, deadWorkerReleased: 0 }); // invisible to repair
+      expect(await reconcileSlotCounters(db)).toBe(0); // first sighting: only recorded
+      expect(await reconcileSlotCounters(db)).toBe(0); // seen again, not old enough
+      expect(await runningCount(queue.id)).toBe(1);
+      await setAudit(queue.id, 130 * SEC); // confirmed for longer than the 120 s window, and still fresh
+      expect(await reconcileSlotCounters(db)).toBe(1);
+      expect(await runningCount(queue.id)).toBe(0);
+      expect(await db.collection('slot_audits').countDocuments({})).toBe(0);
+    });
+
+    it('kill after the reservation delete, before the decrement', async () => {
+      const queue = await newQueue();
+      const { job, claimed } = await claimOne(queue);
+      await db.collection('jobs').updateOne({ id: job.id }, { $set: { status: 'completed' } });
+      await db.collection('queue_slot_reservations').deleteOne({ id: claimed.reservation_id });
+      expect(await runningCount(queue.id)).toBe(1);
+      await reconcileSlotCounters(db);
+      await setAudit(queue.id, 130 * SEC);
+      expect(await reconcileSlotCounters(db)).toBe(1);
+      expect(await runningCount(queue.id)).toBe(0);
+    });
+
+    it('raises a counter that is below the number of reservations (over-admission) the same way', async () => {
+      const queue = await newQueue();
+      await claimOne(queue);
+      await db.collection('queues').updateOne({ id: queue.id }, { $set: { running_count: 0 } });
+      expect(await reconcileSlotCounters(db)).toBe(0);
+      expect(await runningCount(queue.id)).toBe(0);
+      await setAudit(queue.id, 130 * SEC);
+      expect(await reconcileSlotCounters(db)).toBe(1);
+      expect(await runningCount(queue.id)).toBe(await reservationCount(queue.id));
+      expect(await runningCount(queue.id)).toBe(1);
+    });
+
+    it('two concurrent passes lower the counter once', async () => {
+      const queue = await newQueue();
+      await db.collection('queues').updateOne({ id: queue.id }, { $inc: { running_count: 1 } });
+      await reconcileSlotCounters(db);
+      await setAudit(queue.id, 130 * SEC);
+      const results = await Promise.all([reconcileSlotCounters(db), reconcileSlotCounters(db), reconcileSlotCounters(db)]);
+      expect(results.reduce((a, b) => a + b, 0)).toBe(1);
+      expect(await runningCount(queue.id)).toBe(0);
+      await reconcileSlotCounters(db); // any audit a losing pass re-created is cleaned up
+      expect(await db.collection('slot_audits').countDocuments({})).toBe(0);
+      expect(await runningCount(queue.id)).toBe(0);
+    });
+
+    it('an audit nobody refreshed for a long time restarts its clock instead of counting as confirmed', async () => {
+      const queue = await newQueue();
+      await db.collection('queues').updateOne({ id: queue.id }, { $inc: { running_count: 1 } });
+      await reconcileSlotCounters(db);
+      await setAudit(queue.id, 600 * SEC, 300 * SEC); // same pair, left over from a stopped cluster
+      expect(await reconcileSlotCounters(db)).toBe(0);
+      expect(await runningCount(queue.id)).toBe(1);
+      const audit = (await db.collection('slot_audits').findOne({ _id: queue.id as any }))!;
+      expect(Date.now() - audit.first_seen.getTime()).toBeLessThan(60 * SEC);
+    });
+
+    it('never touches a consistent queue, and drops a leftover audit for it', async () => {
+      const queue = await newQueue();
+      await claimOne(queue);
+      await db.collection('slot_audits').insertOne({
+        _id: queue.id as any, running_count: 1, docs: 0, first_seen: new Date(0), last_seen: new Date(),
+      });
+      expect(await reconcileSlotCounters(db)).toBe(0);
+      expect(await runningCount(queue.id)).toBe(1);
+      expect(await db.collection('slot_audits').countDocuments({})).toBe(0);
+    });
+
+    it('restarts the clock when the divergence changed', async () => {
+      const queue = await newQueue();
+      await db.collection('queues').updateOne({ id: queue.id }, { $inc: { running_count: 1 } });
+      await reconcileSlotCounters(db);
+      await setAudit(queue.id, 130 * SEC);
+      // A real reserve lands meanwhile: counter and document both move, the pair differs from the audit.
+      await makeJob(db, queue.id, { run_at: new Date(Date.now() - 1000) });
+      expect(await reserveSlot(db, queue.id, 'w1')).not.toBeNull();
+      expect(await reconcileSlotCounters(db)).toBe(0);
+      expect(await runningCount(queue.id)).toBe(2);
     });
   });
 });

@@ -15,6 +15,12 @@ import { v4 as uuidv4 } from 'uuid';
  * A second release of the same slot deletes nothing and therefore
  * decrements nothing, so double releases are harmless. All time comparisons
  * use the database clock ($$NOW), never the worker clock (R7).
+ *
+ * The invariant holds per operation, not across a crash: the counter and the
+ * document are separate writes, so a worker killed between them leaves the
+ * counter one off. core/reaper.ts reconcileSlotCounters repairs that in either
+ * direction once the divergence has stood unchanged for its confirmation
+ * window, so the "exactly once" above is eventual, not instantaneous.
  */
 
 const RUNNABLE_STATUSES = ['queued', 'scheduled', 'retrying'];

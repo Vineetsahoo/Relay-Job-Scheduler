@@ -1,0 +1,67 @@
+server_tokens off;
+
+server {
+  listen 8080;
+  root /usr/share/nginx/html;
+  index index.html;
+
+  # Docker's embedded DNS; the variable in proxy_pass makes nginx re-resolve "api" so an api
+  # container that restarts with a new IP is still reachable.
+  resolver 127.0.0.11 valid=10s ipv6=off;
+  set $api http://api:4000;
+
+  # Security headers are repeated in each static location because add_header in a location
+  # replaces the inherited ones. /api, /v1 and /health get theirs (helmet) from the API.
+  #
+  # Client over a trusted proxy (cloud LB, Caddy, Cloudflare): set TRUSTED_PROXY_CIDR (substituted
+  # by the nginx image's envsubst templates) so the real client IP, not the proxy's, reaches the api.
+  # The default 127.0.0.1/32 trusts nothing that can reach this container.
+  set_real_ip_from ${TRUSTED_PROXY_CIDR};
+  real_ip_header X-Forwarded-For;
+  real_ip_recursive on;
+
+  # Liveness of the api through the single public port (uptime checks); reveals only ok/unavailable.
+  location = /health {
+    proxy_pass $api;
+    proxy_set_header Host $host;
+  }
+
+  location /api/ {
+    client_max_body_size 2m;
+    proxy_pass $api;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    # Overwrite, never append: the api trusts exactly one hop (TRUST_PROXY=1).
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;      # server-sent events
+    proxy_read_timeout 1h;
+  }
+
+  location /v1/ {
+    client_max_body_size 6m;  # batch endpoint allows 5 MB
+    proxy_pass $api;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+  }
+
+  location /assets/ {
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+    add_header Cache-Control "public, max-age=31536000, immutable" always;
+    try_files $uri =404;
+  }
+
+  location / {
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+    add_header Cache-Control "no-cache" always;
+    try_files $uri /index.html;
+  }
+}

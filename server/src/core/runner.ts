@@ -8,7 +8,7 @@ import { reserveSlot, returnSlot } from './slots';
 import { claimJob } from './claim';
 import { AttemptOutcome, finishAttempt } from './attempt';
 import { renewLease, renewIntervalMs } from './lease';
-import { reapExpiredLeases, repairSlots } from './reaper';
+import { reapExpiredLeases, repairSlots, reconcileSlotCounters } from './reaper';
 import { DEFAULT_TIMEOUT_MS } from './constants';
 import { materializeDue } from './cron';
 import { takeToken, refundToken } from './rateLimit';
@@ -186,6 +186,7 @@ export class RelayWorker {
   private async reap(): Promise<void> {
     await reapExpiredLeases(this.db);
     await repairSlots(this.db);
+    await reconcileSlotCounters(this.db);
   }
 
   /** One poll cycle. Returns how many jobs were claimed (and started). */

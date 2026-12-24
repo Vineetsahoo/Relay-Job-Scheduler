@@ -8,6 +8,9 @@
  * JWT_SECRET and RELAY_ENCRYPTION_KEY (passed on to the workers; must match the API's),
  * METRICS_TOKEN (if the API has one; otherwise /metrics must be reachable from loopback).
  * It registers its own user (or logs in when CHAOS_EMAIL/CHAOS_PASSWORD already exist).
+ * Flags: --jobs N, --workers N, --kill-every 5s, --latency 20-120 (receiver delay, ms),
+ * --settle-seconds 240 (how long live workers may take to repair slots before the running_count
+ * and drift checks), --allow-no-reaps (skip the check that the reaper recovered at least one killed attempt).
  * Exits non-zero if any assertion fails.
  */
 import { fork, ChildProcess } from 'child_process';
@@ -15,10 +18,10 @@ import path from 'path';
 import type { AddressInfo } from 'net';
 import { MongoClient } from 'mongodb';
 import { createEchoServer } from './echo-receiver/receiver';
-import { KillScheduler, countDuplicates, formatSummary, evaluate, parseDuration, parseSlotDrift, Summary } from './chaosLib';
+import { KillScheduler, completedWithoutAck, countDuplicates, formatSummary, evaluate, parseDuration, parseSlotDrift, Summary } from './chaosLib';
 
 const TERMINAL = ['completed', 'dead_letter', 'cancelled', 'failed'];
-const MAX_RUN_MS = 10 * 60_000;
+const MAX_RUN_MS = 20 * 60_000; // p95 was 374 s with a kill every 5 s; 10 min was too tight
 
 function arg(name: string, def: string): string {
   const i = process.argv.indexOf(`--${name}`);
@@ -31,6 +34,18 @@ const env = (n: string, def?: string): string => {
 };
 
 const JOBS = Number(arg('jobs', '2000'));
+if (!Number.isInteger(JOBS) || JOBS < 1) {
+  console.error('--jobs must be an integer >= 1');
+  process.exit(2);
+}
+const KILL_EVERY_GIVEN = process.argv.includes('--kill-every');
+const ALLOW_NO_REAPS = process.argv.includes('--allow-no-reaps');
+// Time the live workers get to repair leaked slots after the last job is terminal: the reaper runs
+// every 10 s, a provisional reservation of a dead worker is repaired after 60 s (reservation) and
+// 30 s (heartbeat), and a counter/document divergence after the 120 s reconcile window (plus a
+// reaper pass or two). 240 s covers all of them.
+const SETTLE_MS = Number(arg('settle-seconds', '240')) * 1000;
+const [LAT_MIN, LAT_MAX] = arg('latency', '20-120').split('-').map(Number);
 const WORKERS = Number(arg('workers', '3'));
 const KILL_EVERY_MS = parseDuration(arg('kill-every', '5s'));
 const API = env('API_URL', 'http://localhost:4000').replace(/\/$/, '');
@@ -91,6 +106,7 @@ async function main() {
   const receiver = createEchoServer({
     secret: s.secret,
     failRate: 0.1,
+    latencyMs: [LAT_MIN, LAT_MAX ?? LAT_MIN],
     onDelivery: (d) => {
       attempts.set(d.job_id, (attempts.get(d.job_id) ?? 0) + 1);
       if (d.status === 200) accepted.set(d.job_id, (accepted.get(d.job_id) ?? 0) + 1);
@@ -161,25 +177,51 @@ async function main() {
     await new Promise((r) => setTimeout(r, 500));
   }
 
-  // Let the reaper settle running_count if the last worker was just killed, then stop everything.
+  // Settle: the workers keep running (their reaper repairs slots) but nothing is killed any more.
+  // Wait until every queue is at running_count 0 and the drift metric reads 0, up to SETTLE_MS.
+  const scrapeDrift = async (retries: number): Promise<number | null> => {
+    for (let attempt = 1; attempt <= retries; attempt++) {
+      try {
+        const res = await fetch(`${API}/metrics`, { headers: process.env.METRICS_TOKEN ? { Authorization: `Bearer ${process.env.METRICS_TOKEN}` } : {} });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const v = parseSlotDrift(await res.text());
+        if (v === null) throw new Error('relay_slot_drift not in the scrape');
+        return v;
+      } catch (err) {
+        console.error(`metrics scrape ${attempt}/${retries} failed: ${(err as Error).message}`);
+        if (attempt < retries) await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+    return null;
+  };
+  const settleStart = Date.now();
+  let slotDrift: number | null = null;
+  let queues: any[] = [];
+  while (true) {
+    queues = await db.collection('queues').find({ id: s.queueId }).toArray();
+    slotDrift = await scrapeDrift(1);
+    const clean = queues.every((q) => (q.running_count ?? 0) === 0) && slotDrift === 0;
+    if (clean || Date.now() - settleStart >= SETTLE_MS) break;
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  const settleMs = Date.now() - settleStart;
+  if (slotDrift === null) slotDrift = await scrapeDrift(5);
+  console.log(`settled in ${(settleMs / 1000).toFixed(1)} s (window ${SETTLE_MS / 1000} s)`);
   for (const c of slots) c?.kill('SIGTERM');
   await new Promise((r) => setTimeout(r, 1000));
 
   // Collect the evidence.
-  const docs = await db.collection('jobs').find({ id: { $in: ids } }, { projection: { id: 1, status: 1, created_at: 1, completed_at: 1 } }).toArray();
+  const docs = await db.collection('jobs').find({ id: { $in: ids } }, { projection: { id: 1, status: 1, created_at: 1, completed_at: 1, attempt_count: 1 } }).toArray();
   const byId = new Map(docs.map((d) => [d.id as string, d]));
   const lost = ids.filter((id) => !byId.has(id)).length;
   const completed = docs.filter((d) => d.status === 'completed');
-  const queues = await db.collection('queues').find({ id: s.queueId }).toArray();
-  let slotDrift = NaN;
-  try {
-    const res = await fetch(`${API}/metrics`, { headers: process.env.METRICS_TOKEN ? { Authorization: `Bearer ${process.env.METRICS_TOKEN}` } : {} });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    slotDrift = parseSlotDrift(await res.text());
-  } catch (err) {
-    console.error(`could not read /metrics (${(err as Error).message}); treating relay_slot_drift as failed`);
-  }
+  const execs = await db.collection('job_executions').aggregate([
+    { $match: { job_id: { $in: ids } } },
+    { $group: { _id: null, lost: { $sum: { $cond: [{ $eq: ['$status', 'lost'] }, 1, 0] } } } },
+  ]).toArray();
+  const retriedJobs = docs.filter((d) => ((d as any).attempt_count ?? 0) > 1).length;
   const summary: Summary = {
+    requestedJobs: JOBS,
     total: ids.length,
     completed: completed.length,
     deadLettered: docs.filter((d) => d.status === 'dead_letter').length,
@@ -190,11 +232,19 @@ async function main() {
     totalAttempts: [...attempts.values()].reduce((a, b) => a + b, 0),
     latenciesMs: completed.filter((d) => d.completed_at && d.created_at).map((d) => +new Date(d.completed_at) - +new Date(d.created_at)),
     runningCountViolations: queues.filter((q) => (q.running_count ?? 0) !== 0).length,
-    slotDrift: Number.isNaN(slotDrift) ? 1 : slotDrift,
+    slotDrift: slotDrift ?? 0,
+    slotDriftMissing: slotDrift === null,
+    completedWithoutAck: completedWithoutAck(completed.map((d) => d.id as string), accepted),
+    killIntervalMs: KILL_EVERY_GIVEN ? KILL_EVERY_MS : 0,
+    lostExecutions: (execs[0]?.lost as number | undefined) ?? 0,
+    retriedJobs,
+    allowNoReaps: ALLOW_NO_REAPS,
     elapsedMs: Date.now() - t0,
+    settleMs,
     timedOut,
   };
   console.log('\n' + formatSummary(summary));
+  console.log(`workers killed: ${killed}`);
 
   receiver.close();
   await mongo.close();

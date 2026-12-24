@@ -78,6 +78,8 @@ export const INDEX_SPECS: IndexSpec[] = [
     options: { unique: true, partialFilterExpression: STRING_KEY('job_id') },
   },
   { collection: 'queue_slot_reservations', key: { worker_id: 1, reserved_at: 1 } },
+  // Per-queue reservation counts (slot reconcile, repairs). Non-unique.
+  { collection: 'queue_slot_reservations', key: { queue_id: 1 } },
 
   { collection: 'rate_windows', key: { expires_at: 1 }, options: { expireAfterSeconds: 0 } },
   // One counter per API key per second; uniqueness makes concurrent upserts converge on one document.

@@ -1,12 +1,11 @@
 # Design Decisions
 
-This project was deliberately scoped to be **basic and easy to understand**
-rather than maximally feature-complete — the goal was a system where every
-piece of reliability-critical logic (claiming, retries, DLQ, graceful
-shutdown) is something you can read top-to-bottom in one file and understand,
-rather than something spread across abstraction layers. Below are the
-trade-offs that scoping decision implies, and what a production version
-would add.
+Relay started as a deliberately basic scheduler: every piece of
+reliability-critical logic (claiming, retries, DLQ, graceful shutdown) in one
+file you could read top to bottom. Version 2 keeps that goal but moves the
+logic out of the old 400-line `worker.ts` into small modules under
+`server/src/core/`, each starting with a comment that states the one invariant
+it protects. Below are the trade-offs behind the current design.
 
 ## MongoDB as the only infrastructure dependency
 
@@ -49,45 +48,194 @@ its own deployable package with its own dependency tree (it doesn't need
 `express` or `cors`, for instance), so the two can be released and scaled
 completely independently. Not worth the ceremony here.
 
-## Per-queue concurrency limiting via application-level round-trips
+## Leases, fencing and the reaper
 
-**Decision:** The worker first queries each active queue's current
-running-job count, then issues one `findOneAndUpdate` claim per job slot
-available in that queue — rather than one giant cross-queue atomic operation.
+**Decision:** A running job holds a lease. A worker that stops renewing it
+loses the job to a reaper, and a counter called the fence keeps a late worker
+from overwriting what happened in the meantime.
 
-**Why:** Readability. A single operation that correctly enforces per-queue
-concurrency limits *and* cross-queue priority *and* atomic claiming
-simultaneously would be a complex aggregation pipeline. Splitting it into
-"one simple, well-understood findOneAndUpdate, looped over queues in
-priority order" trades a small amount of round-trip latency for code a new
-engineer can read in thirty seconds.
+**How it works** (`core/claim.ts`, `core/lease.ts`, `core/attempt.ts`,
+`core/reaper.ts`):
 
-**Trade-off:** More database round trips per poll cycle. At the job volumes
-this system is designed for, that's negligible.
+- Claiming is one `findOneAndUpdate` with a pipeline update. It picks a due job
+  (`queued`, `scheduled` or `retrying`), sets `status: running`, adds 1 to
+  `fence`, and sets `lease_expires_at` to the database's `$$NOW` plus the job
+  timeout plus 30 seconds.
+- While the attempt runs, the worker renews the lease every
+  `min((timeout + 30 s) / 3, 5 s)`. The renewal is filtered on
+  `{ id, fence, status: 'running' }`. If it matches nothing, the job was reaped,
+  cancelled or claimed again, and the worker aborts the handler through its
+  `AbortSignal` and writes nothing. If the renewal throws (Mongo is slow for a
+  moment), that is treated as transient and retried on the next tick. Only a
+  real "no match" answer stops the work.
+- Every way an attempt can end (completed, failed, released at shutdown, lost) is
+  one update filtered on the same `{ id, fence, status: 'running' }`. Only the
+  writer whose update matched does the follow-up: closing the execution row,
+  releasing the queue slot, writing the dead letter entry. A worker that was
+  paused for a minute and wakes up holding fence 3 on a job that is now at
+  fence 4 matches nothing and changes nothing.
+- Every worker runs a reaper every 10 seconds. It finds `running` jobs whose
+  lease has passed and ends each attempt as `lost`, which is a retryable
+  failure under the job's own retry policy. Two reapers racing on the same job
+  are sorted out by the same fenced update.
+- Every time comparison involving a lease or `run_at` uses the database clock
+  (`$$NOW` inside the query). A worker's own clock is never compared with a
+  lease, so a worker with a skewed clock cannot steal or hoard jobs.
+- On SIGTERM a worker stops claiming and waits up to 30 seconds for running
+  jobs. Whatever is left is aborted and released back to the queue without using
+  up an attempt. A job released three times counts the next release as a failure,
+  so a job that keeps outliving shutdowns cannot loop forever. Compose gives the
+  worker a 40 second `stop_grace_period` so Docker does not SIGKILL it first.
 
-## Crashed workers aren't automatically detected and requeued
+**Why the earlier approach was dropped:** the first version left crashed jobs
+stuck and relied on an operator to retry them, because a naive watchdog is the
+classic way to create double execution: a slow worker looks identical to a dead
+one. The lease plus the fence is what makes it safe to act on that suspicion.
+The reaper may be wrong about a worker being dead, and when it is, the worker's
+late write is rejected.
 
-**Decision:** If a worker process dies mid-execution (not via graceful
-`SIGTERM`, but a hard crash or `kill -9`), its claimed jobs stay in
-`claimed`/`running` status indefinitely. The Workers page will show that
-worker's heartbeat going stale, and an operator can identify and manually
-retry the affected jobs via the dashboard's retry button.
+**Trade-offs:**
 
-**Why:** Automatically reclaiming a "stuck" job is the single easiest place
-for a scheduler to introduce silent double-execution bugs — a worker that's
-just slow (a long HTTP call, GC pause) looks identical from the outside to a
-worker that's actually dead, and if both a "watchdog" and the *original*
-slow worker eventually try to finish the same job, you get exactly the kind
-of subtle bug this project is trying to demonstrate how to avoid.
+- Recovery is slow by design. A killed worker's job waits for its lease to run
+  out: the timeout plus 30 seconds since the last renewal. With the default
+  300 s timeout that is up to about 5.5 minutes. In the chaos run this showed up
+  as a p95 create-to-complete time of 374 s with a worker killed every 5 s.
+  Shorter `timeout_seconds` on a queue or job means faster recovery.
+- The fence protects Relay's own records. It cannot recall an HTTP request that
+  already left. If a worker is fenced out while its request is in flight, the
+  receiver may see that delivery and then the retry. This is why delivery is
+  at-least-once and why receivers must dedupe on `Relay-Job-Id`.
+- A handler that ignores its `AbortSignal` cannot be stopped. Its slot is freed
+  at timeout, so concurrency can briefly exceed the limit. The built-in handlers
+  all honor the signal.
 
-**Trade-off:** A production system would add a **lease/lock timeout**: the
-claim query would set `claimed_at` and a `lease_expires_at`; a periodic
-reaper job would look for `status='claimed' AND lease_expires_at < now()`
-and requeue those, likely combined with a fencing token so a since-recovered
-original worker can detect it's been superseded and abandon its result
-rather than writing it. This is the most significant piece of reliability
-machinery intentionally left out of this "basic" build, and it's the first
-thing to add if this went to production.
+## Why insert-then-advance for cron
+
+**Decision:** A cron template with `next_run_at = T` becomes a job in two steps
+(`core/cron.ts`): first insert the job with the idempotency key
+`cron:<template id>:<T as ISO time>`, then advance `next_run_at` with an update
+filtered on `next_run_at: T`.
+
+**Why:** Every worker runs the scheduler loop, so several of them see the same
+due template at once. The unique index on `(queue_id, idempotency_key)` turns
+step 1 into "the first insert wins, the others dedupe". The filter on step 2
+makes the advance succeed once. The result is one job per tick however many
+schedulers race. The old code read the template and inserted without either
+guard, so two workers could each insert a job.
+
+The order matters. Advancing first and inserting second would lose a tick if
+the process died between the two. Inserting first means a crash leaves the job
+created and the template not yet advanced, and the next pass repeats the insert
+(a no-op dedupe) and then advances. No transaction is needed.
+
+Other rules that came out of this:
+
+- The next tick is computed before anything is inserted. A template with a
+  broken expression or zone is counted in `relay_template_errors_total` and
+  skipped, rather than failing the same insert on every pass.
+- Cron and timezone are validated when a template is created or changed. An
+  expression that never fires (`0 0 30 2 *`) or an unknown zone is a 400.
+- A template that fell behind (workers were down) produces one catch-up job, and
+  its next tick is the first one strictly after now. It does not replay every
+  missed tick.
+- When clocks fall back, an expression that pins specific hours fires once, not
+  twice. One that matches every hour keeps firing every real hour.
+
+**Known limits:** `*/15 1 * * *`-style expressions (a fixed hour with several
+minutes) can still repeat during the repeated hour on a fall-back night. A
+template that is permanently broken is retried on every scheduler pass, so many
+of them can slow the pass down; the `relay_template_stuck` gauge shows templates
+that are overdue.
+
+## Why a slot counter instead of transactions
+
+**Decision:** A queue's concurrency limit is enforced with a counter,
+`queues.running_count`, and one reservation document per running job in
+`queue_slot_reservations`. There are no multi-document transactions.
+
+**Why:** The first version counted running jobs and then claimed separately, so
+two workers could both see "4 of 5" and both claim. The fix needs "check the
+limit and take a slot" to be one atomic step. A conditional increment does that
+on a single document:
+
+```
+updateOne({ id: queue, is_paused: false, $expr: { $lt: [running_count, concurrency_limit] } },
+          { $inc: { running_count: 1 } })
+```
+
+If it modified a document, the worker owns a slot. It then inserts a
+reservation document and, after the claim, attaches the job id to it. Releasing
+works the other way round: delete the reservation, and decrement the counter
+only if that delete removed a document. The one invariant is that the counter
+goes down once per reservation deleted, by whoever deleted it. A double release
+deletes nothing and decrements nothing.
+
+Transactions would need a replica set and would still serialize on the queue
+document. A counter with a fenced, idempotent release works on a standalone
+MongoDB too, and every step can be read on its own.
+
+**The cost:** the counter and the reservation document are two writes, so a
+worker killed between them leaves the counter off by one, and nothing points at
+the leak. Three repairs close it:
+
+1. The reaper releases reservations whose job is no longer running.
+2. It releases provisional reservations (no job attached for 60 s) that belong to
+   workers with no heartbeat for 30 s.
+3. `reconcileSlotCounters` is the safety net for what the first two cannot see.
+   It compares `running_count` with the number of reservation documents. A
+   difference is only a suspicion, because a healthy worker looks like that for a
+   millisecond. The suspicion is stored in `slot_audits`. Only when the same pair
+   of numbers has been seen continuously for 120 seconds does one worker (the
+   winner of a `findOneAndDelete` on the audit) correct the counter with a
+   compare-and-set. It fixes both directions: a high counter wastes capacity, a
+   low one over-admits.
+
+So "exactly once" holds per operation and eventually across crashes, not
+instantly. `relay_slot_drift` reports the difference on every scrape. A queue
+can sit a minute or two short of capacity after a worker is killed at the wrong
+moment. The chaos run ends with every queue at `running_count` 0 and no drift. (An earlier chaos run did catch a rare counter leak of exactly this kind; the reconcile pass exists because of it.)
+
+## SSRF guard
+
+**Decision:** Relay makes requests to URLs that users supply, so every outbound
+request goes through a guard (`delivery/ssrf.ts`). Private targets are blocked
+by default.
+
+**Two layers**, because one is not enough:
+
+- Before any I/O, `assertUrlAllowed` checks the URL: only `http` and `https`, no
+  username or password, no `localhost` names, and for an IP-literal host the
+  address must be public. The URL parser has already normalized decimal, octal
+  and hex spellings of IPv4, so `http://2130706433/` is seen as `127.0.0.1`.
+- At connect time, a custom DNS lookup resolves every address for the host,
+  rejects the request if any of them is blocked, and hands the socket the first
+  address it checked. The address that was validated is the address that is
+  dialed, so a DNS rebinding between check and connect cannot swap it. IP
+  literals skip the lookup, which is why the first layer exists.
+
+What counts as public is `unicast` only, via `ipaddr.js`. That excludes
+loopback, private (`10/8`, `172.16/12`, `192.168/16`), link-local, unique-local
+(`fc00::/7`), carrier-grade NAT, multicast, reserved, `0.0.0.0/8`, the cloud
+metadata addresses and IPv4-mapped IPv6 forms of all of those. An address it
+cannot parse is blocked.
+
+**Redirects** are not left to the HTTP client. Relay follows 307 and 308 itself,
+up to 3 hops, and runs the full check on every target before connecting. A public
+URL that redirects to `http://169.254.169.254/` fails as `ssrf_blocked` with no
+request to the private address. 301, 302 and 303 are not followed at all,
+because they turn a POST into a GET and the receiver would never get the event.
+User-supplied headers are dropped when a redirect changes origin, so an
+`Authorization` header does not follow a redirect to another host.
+
+**Escape hatches:** `RELAY_ALLOWED_HOSTS` exempts named hosts (the compose demo
+uses `echo-receiver`). `RELAY_ALLOW_PRIVATE_TARGETS=true` allows private
+ranges but keeps link-local and metadata addresses blocked; only an explicit
+allowed host unblocks those. A warning is logged when it is on.
+
+**What it does not do:** it does not restrict ports on public hosts, the host
+allowlist ignores ports, and a receiver that echoes request headers into its
+response body will have them stored in the job's 4 KB response snippet. It
+protects Relay's network position, not what you choose to send to a public host.
 
 ## Polling instead of WebSockets for the dashboard
 
@@ -101,9 +249,10 @@ staleness is completely acceptable (nobody needs sub-second updates on
 "is my batch job done yet"), it's the right amount of engineering.
 
 **Trade-off:** Higher constant request volume, and updates are not
-instantaneous. Real-time push (WebSockets, listed as a bonus feature) would
-be the natural upgrade if the dashboard needed to feel "live" for
-fast-moving operational monitoring.
+instantaneous. The v2 plan included Server-Sent Events for the overview and
+job pages, and it was cut to keep the scope on delivery guarantees. The
+dashboard still polls. Real-time push would be the natural upgrade if it
+needed to feel "live" for fast-moving operational monitoring.
 
 ## No arbitrary user code execution
 
@@ -128,18 +277,18 @@ lifecycle, concurrency handling, and documentation solid:
 - **Workflow dependencies (DAGs)** — a real feature, but a genuinely separate
   subsystem (dependency graph resolution, partial-failure semantics) that
   would have doubled the scope without deepening the core reliability story.
-- **Rate limiting / distributed locking beyond job claiming** — the
-  `SKIP LOCKED` claim mechanism *is* a form of distributed locking; a
-  general-purpose distributed lock service for arbitrary application use is
-  a different, broader problem.
+- **A general-purpose distributed lock service** — claiming, leases and fencing
+  are locking for jobs, and that is as far as it goes. (Per-queue rate limits
+  and per-key API limits were added in v2.)
 - **Queue sharding** — not meaningful at the scale a single-Postgres-instance
   system targets; see the ER diagram doc's performance-considerations
   section for what this would look like if job volume grew far past what a
   single Postgres instance could serve.
-- **Role-based access control** — organizations currently have `owner` /
-  `admin` / `member` roles stored in the schema, but every route only checks
-  *membership*, not role — a real RBAC layer (e.g. only owners can delete a
-  project) was cut to keep the auth middleware simple to read.
+- **Full role-based access control** — organizations have `owner` / `admin` /
+  `member` roles. Since v2 the credential routes (API key, signing secret) and
+  the workers view require owner or admin, but most queue, job and project
+  routes still only check *membership*. There is also no way to invite a second
+  user into an organization; see the deployment model in `runbooks.md`.
 - **AI-generated failure summaries** — genuinely useful, but adds an external
   API dependency (and cost) to a project whose core value is demonstrating
   scheduler mechanics, not LLM integration.

@@ -12,14 +12,12 @@ dotenv.config();
 
 import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
-import { connectDb, getDb } from './db/client';
+import { Db } from 'mongodb';
+import { connectDb } from './db/client';
 import { loadConfigOrExit } from './config';
 import { generateApiKey, newEncryptedSigningSecret } from './security/apiKeys';
-
-loadConfigOrExit();
-
-// ── CLI flag ──────────────────────────────────────────────────────────────────
-const FORCE = process.argv.includes('--force');
+import { buildJobDoc } from './core/jobDoc';
+import { seedRefusal } from './seedGuard';
 
 // ── time helpers ──────────────────────────────────────────────────────────────
 const daysAgo   = (n: number) => new Date(Date.now() - n * 86_400_000);
@@ -155,14 +153,13 @@ const WORKER_TEMPLATES = [
 ];
 
 // ── main ──────────────────────────────────────────────────────────────────────
-async function seed() {
-  await connectDb();
-  const db = getDb();
+export async function seed(db: Db, opts: { force: boolean }) {
+  const FORCE = opts.force;
 
   // Optionally wipe collections for a fresh seed
   if (FORCE) {
     console.log('⚠  --force: wiping existing demo data…');
-    for (const col of ['users','organizations','organization_members','projects','queues','retry_policies','workers','worker_heartbeats','jobs','job_executions','scheduled_jobs','dead_letter_entries']) {
+    for (const col of ['users','organizations','organization_members','projects','queues','retry_policies','workers','worker_heartbeats','jobs','job_executions','scheduled_jobs','dead_letter_entries','queue_slot_reservations']) {
       await db.collection(col).deleteMany({});
     }
   }
@@ -298,6 +295,9 @@ async function seed() {
           base_delay_seconds: qDef.baseDelay,
           max_delay_seconds: qDef.maxDelay,
           max_attempts: qDef.maxAttempts,
+          running_count: 0, // set from the seeded running jobs below
+          rate_limit: null,
+          default_timeout_seconds: 300,
           created_at: daysAgo(40),
         });
       }
@@ -341,6 +341,7 @@ async function seed() {
       const qId = queueIdMap[qDef.name];
       const jobDocs: any[] = [];
       const executionDocs: any[] = [];
+      const reservationDocs: any[] = [];
 
       for (let i = 0; i < projDef.jobsPerQueue; i++) {
         const jobId = uuidv4();
@@ -378,25 +379,40 @@ async function seed() {
 
         const errorMsg = ['failed','dead_letter'].includes(status) ? pick(ERRORS) : null;
 
-        jobDocs.push({
-          id: jobId,
-          queue_id: qId,
+        // Built the same way the API builds jobs (v2 fields: fence, lease, retry snapshot, timeout),
+        // then given the demo state. A seeded `running` job holds a lease that expires in the future
+        // plus a matching slot reservation, so the reaper treats it like a real running job.
+        const base = buildJobDoc({
+          queueId: qId,
           type,
           payload: p,
           priority: rand(0, 10),
+          runAt,
+          retry: { strategy: qDef.strategy, base_delay_seconds: qDef.baseDelay, max_delay_seconds: qDef.maxDelay, max_attempts: qDef.maxAttempts },
+          timeoutMs: 300_000,
+        });
+        const job: any = {
+          ...base,
+          id: jobId,
           status,
-          run_at: runAt,
           attempt_count: attemptCount,
-          max_attempts: qDef.maxAttempts,
           claimed_by: claimedBy,
           started_at: startedAt,
           completed_at: completedAt,
           result: completedAt ? { success: true, duration_ms: durationMs, processed_at: completedAt.toISOString() } : null,
           error: errorMsg,
-          batch_id: null,
           created_at: createdAt,
           updated_at: completedAt ?? startedAt ?? createdAt,
-        });
+          fence: status === 'queued' || status === 'scheduled' ? 0 : attemptCount,
+        };
+        if (status === 'running') {
+          job.claimed_at = startedAt;
+          job.lease_owner = claimedBy ?? 'seed';
+          job.lease_expires_at = inMins(10);
+          job.fence = attemptCount;
+          reservationDocs.push({ id: uuidv4(), queue_id: qId, worker_id: claimedBy ?? 'seed', job_id: jobId, reserved_at: startedAt ?? createdAt });
+        }
+        jobDocs.push(job);
 
         // Job executions (one per attempt)
         for (let attempt = 1; attempt <= attemptCount; attempt++) {
@@ -411,6 +427,7 @@ async function seed() {
             job_id: jobId,
             worker_id: claimedBy ?? (workerIds.length ? pick(workerIds) : null),
             attempt_number: attempt,
+            fence: attempt,
             status: execStatus,
             started_at: execStart,
             finished_at: execEnd,
@@ -427,6 +444,10 @@ async function seed() {
 
       if (jobDocs.length)       await db.collection('jobs').insertMany(jobDocs);
       if (executionDocs.length) await db.collection('job_executions').insertMany(executionDocs);
+      if (reservationDocs.length) {
+        await db.collection('queue_slot_reservations').insertMany(reservationDocs);
+        await db.collection('queues').updateOne({ id: qId }, { $inc: { running_count: reservationDocs.length } });
+      }
       totalJobs += jobDocs.length;
     }
     console.log(`  ✓ ${totalJobs} jobs + executions`);
@@ -442,6 +463,7 @@ async function seed() {
           payload: d.p,
           attempt_count: d.attempts,
           last_error: d.error,
+          reason: 'attempts_exhausted',
           moved_at: minsAgo(rand(1,1440)),
         }))
       );
@@ -452,7 +474,17 @@ async function seed() {
   console.log('\n✅  Seed complete!');
   console.log(`   Email:    ${DEMO_EMAIL}`);
   console.log(`   Password: ${DEMO_PASSWORD}`);
-  process.exit(0);
 }
 
-seed().catch(err => { console.error('Seed failed:', err); process.exit(1); });
+if (require.main === module) {
+  const refusal = seedRefusal();
+  if (refusal) {
+    console.error(refusal);
+    process.exit(1);
+  }
+  loadConfigOrExit();
+  connectDb()
+    .then((db) => seed(db, { force: process.argv.includes('--force') }))
+    .then(() => process.exit(0))
+    .catch((err) => { console.error('Seed failed:', err); process.exit(1); });
+}

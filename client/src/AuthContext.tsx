@@ -17,11 +17,11 @@ interface AuthContextValue {
   logout: () => void;
 }
 
-// Demo admin credentials — these match the seed script in server/src/seed.ts
-export const DEMO_CREDENTIALS = {
-  email: 'admin@demo.com',
-  password: 'demo1234',
-} as const;
+// Demo admin credentials — these match the seed script in server/src/seed.ts. Development builds
+// only: a production bundle contains neither the credentials nor the one-click demo login.
+export const DEMO_CREDENTIALS = import.meta.env.DEV
+  ? ({ email: 'admin@demo.com', password: 'demo1234' } as const)
+  : ({ email: '', password: '' } as const);
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
@@ -46,6 +46,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   /** One-click demo login — tries the real API first; falls back to local mock. */
   function loginAsDemo() {
+    if (!import.meta.env.DEV) return;
     setLoading(true);
     api
       .post('/api/auth/login', DEMO_CREDENTIALS)

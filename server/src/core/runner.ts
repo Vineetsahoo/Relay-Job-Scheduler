@@ -184,9 +184,20 @@ export class RelayWorker {
   }
 
   private async reap(): Promise<void> {
-    await reapExpiredLeases(this.db);
-    await repairSlots(this.db);
-    await reconcileSlotCounters(this.db);
+    // Independent steps: a failure in one must not starve the others.
+    const steps: Array<[string, () => Promise<unknown>]> = [
+      ['leases', () => reapExpiredLeases(this.db)],
+      ['slot_repair', () => repairSlots(this.db)],
+      ['slot_reconcile', () => reconcileSlotCounters(this.db)],
+    ];
+    for (const [name, fn] of steps) {
+      try {
+        await fn();
+      } catch (err) {
+        metrics.reapErrors.inc({ step: name });
+        console.error(JSON.stringify({ level: 'error', event: 'reap_step_failed', step: name, error: (err as Error)?.message }));
+      }
+    }
   }
 
   /** One poll cycle. Returns how many jobs were claimed (and started). */

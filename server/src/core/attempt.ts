@@ -3,6 +3,7 @@ import { v4 as uuidv4, v5 as uuidv5 } from 'uuid';
 import { ClaimedJob, ExecutionStatus } from '../types';
 import { computeRetryDelaySeconds, hasExhaustedRetries } from '../jobs/retryPolicy';
 import { releaseSlotForJob } from './slots';
+import { DEFAULT_RETRY } from './jobDoc';
 import { deadLetterReason, metrics, safeLabel, typeLabel } from './metrics';
 import { jobLog } from './jobLog';
 
@@ -98,7 +99,8 @@ export async function finishAttempt(
     execStatus = tag('failed');
     execError = f.error;
     level = 'error';
-    const retry = job.retry;
+    // A job without a retry snapshot (legacy or hand-written row) falls back to the default policy.
+    const retry = job.retry ?? DEFAULT_RETRY;
     if (f.retryable && !hasExhaustedRetries(retry, attempt)) {
       const delaySeconds =
         f.retryAfterSeconds !== undefined && Number.isFinite(f.retryAfterSeconds)

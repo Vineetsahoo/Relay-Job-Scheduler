@@ -53,6 +53,19 @@ describe('reaper', () => {
     expect(await runningCount(queue.id)).toBe(0);
   });
 
+  it('reaps a job whose retry snapshot is missing (default policy) without stopping the others', async () => {
+    const queue = await newQueue();
+    const a = await claimOne(queue);
+    const b = await claimOne(queue);
+    await db.collection('jobs').updateOne({ id: a.job.id }, { $unset: { retry: '', max_attempts: '' } });
+    await expire(a.job.id);
+    await expire(b.job.id);
+    expect(await reapExpiredLeases(db)).toBe(2);
+    expect((await db.collection('jobs').findOne({ id: b.job.id }))!.status).toBe('retrying');
+    expect((await db.collection('jobs').findOne({ id: a.job.id }))!.status).toBe('retrying');
+    expect(await runningCount(queue.id)).toBe(0);
+  });
+
   it('does not reap a live lease', async () => {
     const queue = await newQueue();
     await claimOne(queue);

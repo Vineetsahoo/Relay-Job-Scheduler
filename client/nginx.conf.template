@@ -26,6 +26,12 @@ server {
     proxy_set_header Host $host;
   }
 
+  # Readiness (database reachable and schema migrated), for load balancers and deploy checks.
+  location = /ready {
+    proxy_pass $api;
+    proxy_set_header Host $host;
+  }
+
   location /api/ {
     client_max_body_size 2m;
     proxy_pass $api;
@@ -34,7 +40,6 @@ server {
     # Overwrite, never append: the api trusts exactly one hop (TRUST_PROXY=1).
     proxy_set_header X-Forwarded-For $remote_addr;
     proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_buffering off;      # server-sent events
     proxy_read_timeout 1h;
   }
 

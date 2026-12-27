@@ -122,7 +122,7 @@ Metrics are listed in [api.md](api.md#metrics). Scrape the API and every worker.
 | Slot drift | `abs(relay_slot_drift) > 1` for 5 minutes | See the slot drift runbook. |
 | Stuck cron | `relay_template_stuck > 0` for 10 minutes | A template is overdue by more than two scheduler intervals. |
 | Template errors | `increase(relay_template_errors_total[1h]) > 0` | A template has a broken expression or zone and is being skipped. |
-| Lease renewal trouble | `rate(relay_lease_renewal_errors[5m]) > 0` | `kind=transient` points at slow MongoDB, `kind=fenced` at workers that lost jobs. |
+| Lease renewal trouble | `rate(relay_lease_renewal_errors_total[5m]) > 0` | `kind=transient` points at slow MongoDB, `kind=fenced` at workers that lost jobs. |
 | API not ready | `GET /ready` not 200 | MongoDB unreachable or the schema is behind this build (run the migration). |
 
 `/health` only checks that MongoDB answers a ping; use `/ready` for readiness.

@@ -242,7 +242,7 @@ string on a job is looked up there at execution time.
 | `relay_job_duration_seconds{queue,type,outcome}` | worker | Attempt duration histogram |
 | `relay_retries_total`, `relay_dead_letter_total{reason}` | worker | Retries scheduled, jobs moved to the dead letter queue |
 | `relay_leases_reaped_total` | worker | Expired leases the reaper ended |
-| `relay_lease_renewal_errors{kind}` | worker | Lease renewal problems |
+| `relay_lease_renewal_errors_total{kind}` | worker | Lease renewal problems |
 | `relay_release_total` | worker | Attempts released back to the queue at shutdown |
 | `relay_template_errors_total` | worker | Cron templates that failed to materialize |
 

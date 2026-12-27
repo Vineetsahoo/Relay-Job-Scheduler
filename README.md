@@ -231,7 +231,7 @@ The API and workers exit at startup with a readable message if a required value 
 
 ## Running from source
 
-You need Node.js 20 and a MongoDB 6.0+ you can reach (local, Docker, or Atlas).
+You need Node.js 22 and a MongoDB 6.0+ you can reach (local, Docker, or Atlas).
 
 ```bash
 cd server

@@ -130,6 +130,12 @@ export async function materializeDue(db: Db, now: Date = new Date(), limit = 100
 
   for (const t of templates) {
     try {
+      // A template whose queue was deleted (or never existed) can only create jobs nobody will run.
+      if (!(await db.collection('queues').findOne({ id: t.queue_id }, { projection: { _id: 1 } }))) {
+        await db.collection('scheduled_jobs').updateOne({ id: t.id }, { $set: { is_active: false } });
+        jobLog('template_orphaned', { template_id: t.id, queue_id: t.queue_id });
+        continue;
+      }
       const tz = t.timezone || 'UTC';
       const due = t.next_run_at;
       const advanceTo = catchUpNext(t.cron_expression, tz, due, now);

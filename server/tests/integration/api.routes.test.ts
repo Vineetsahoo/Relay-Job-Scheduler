@@ -62,6 +62,26 @@ describe('api routes', () => {
     });
   });
 
+  describe('queue delete cascade', () => {
+    it('refuses with 409 while a job is running, then deletes the queue with its cron templates and reservations', async () => {
+      const { queue, auth } = await setup();
+      const running = await makeJob(db, queue.id, { status: 'running', fence: 1 });
+      await db.collection('scheduled_jobs').insertOne({
+        id: 'tpl-1', queue_id: queue.id, name: 't', cron_expression: '* * * * *', timezone: 'UTC', job_type: 'noop',
+        payload: {}, is_active: true, last_run_at: null, next_run_at: new Date(), created_at: new Date(),
+      });
+      await db.collection('queue_slot_reservations').insertOne({ id: 'r1', queue_id: queue.id, worker_id: 'w', job_id: running.id, reserved_at: new Date() });
+      expect((await request(app).delete(`/api/queues/${queue.id}`).set(auth)).status).toBe(409);
+      expect(await db.collection('queues').countDocuments({ id: queue.id })).toBe(1);
+
+      await db.collection('jobs').updateOne({ id: running.id }, { $set: { status: 'completed' } });
+      expect((await request(app).delete(`/api/queues/${queue.id}`).set(auth)).status).toBe(204);
+      expect(await db.collection('queues').countDocuments({ id: queue.id })).toBe(0);
+      expect(await db.collection('scheduled_jobs').countDocuments({ queue_id: queue.id })).toBe(0);
+      expect(await db.collection('queue_slot_reservations').countDocuments({ queue_id: queue.id })).toBe(0);
+    });
+  });
+
   describe('recurring validation (Task 3.1, Review Focus 4)', () => {
     const body = (queue_id: string, over: Record<string, unknown> = {}) => ({
       queue_id,

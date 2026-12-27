@@ -23,6 +23,7 @@ export type JobLogEvent =
   | 'released'
   | 'lost'
   | 'lease_renewal_error'
+  | 'template_orphaned'
   | 'claim_error'
   | 'finish_failed'
   | 'release_failed'
@@ -64,7 +65,7 @@ export function safeError(err: unknown): string {
   return cleaned.length > MAX_ERROR_CHARS ? `${cleaned.slice(0, MAX_ERROR_CHARS)}...` : cleaned;
 }
 
-const WARN = new Set<JobLogEvent>(['lost', 'lease_renewal_error', 'retrying', 'log_write_failed']);
+const WARN = new Set<JobLogEvent>(['lost', 'template_orphaned', 'lease_renewal_error', 'retrying', 'log_write_failed']);
 const ERROR = new Set<JobLogEvent>(['failed', 'dead_letter', 'claim_error', 'finish_failed', 'release_failed', 'execute_error', 'refund_failed', 'return_slot_failed', 'template_error']);
 const level = (event: JobLogEvent): 'info' | 'warn' | 'error' => (ERROR.has(event) ? 'error' : WARN.has(event) ? 'warn' : 'info');
 

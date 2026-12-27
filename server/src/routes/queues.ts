@@ -241,7 +241,18 @@ router.delete(
   asyncHandler(async (req, res) => {
     await assertQueueAccess(req.user!.id, req.params.id);
     const db = getDb();
-    await db.collection('queues').deleteOne({ id: req.params.id });
+    const id = req.params.id;
+    // A running job still has a worker behind it; deleting its queue would orphan the slot and the attempt.
+    if (await db.collection('jobs').findOne({ queue_id: id, status: 'running' }, { projection: { _id: 1 } })) {
+      throw new ApiError(409, 'Queue has running jobs; cancel them or wait for them to finish before deleting it');
+    }
+    // Queue first, so nothing can be claimed or materialized for it any more, then its dependents:
+    // cron templates (they would otherwise keep creating jobs for a queue that no longer exists),
+    // slot reservations and the reconcile audit.
+    await db.collection('queues').deleteOne({ id });
+    await db.collection('scheduled_jobs').deleteMany({ queue_id: id });
+    await db.collection('queue_slot_reservations').deleteMany({ queue_id: id });
+    await db.collection('slot_audits').deleteOne({ _id: id as any });
     res.status(204).send();
   })
 );

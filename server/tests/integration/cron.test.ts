@@ -39,6 +39,13 @@ describe('cron materialization', () => {
   const jobsOf = (templateId: string) => db.collection('jobs').find({ scheduled_job_id: templateId }).toArray();
   const NOW = new Date('2026-06-01T10:00:30Z');
 
+  it('deactivates a due template whose queue no longer exists instead of creating jobs', async () => {
+    const t = await makeTemplate('queue-that-was-deleted');
+    expect(await materializeDue(db, NOW)).toEqual({ created: 0, deduped: 0, errors: 0 });
+    expect((await db.collection('scheduled_jobs').findOne({ id: t.id }))!.is_active).toBe(false);
+    expect(await jobsOf(t.id)).toHaveLength(0);
+  });
+
   it('5 concurrent materializeDue on 1 due template -> exactly 1 job (B2)', async () => {
     const { queue } = await makeOrgProjectQueue(db);
     const t = await makeTemplate(queue.id);

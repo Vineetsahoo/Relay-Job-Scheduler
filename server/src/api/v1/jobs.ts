@@ -1,7 +1,7 @@
 import express, { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../../db/client';
-import { asyncHandler, ApiError } from '../../middleware/errors';
+import { asyncHandler, ApiError, assertBatchSize } from '../../middleware/errors';
 import {
   cancelJobOrThrow,
   createJob,
@@ -76,7 +76,7 @@ export function createJobsRouter(): Router {
 
   router.post(
     '/queues/:queueName/jobs',
-    express.json({ limit: SINGLE_LIMIT }),
+    express.json({ limit: SINGLE_LIMIT, inflate: false }),
     asyncHandler(async (req, res) => {
       const db = getDb();
       const queue = await findProjectQueue(db, req.project!.id, req.params.queueName);
@@ -89,13 +89,14 @@ export function createJobsRouter(): Router {
 
   router.post(
     '/queues/:queueName/jobs/batch',
-    express.json({ limit: BATCH_LIMIT }),
+    express.json({ limit: BATCH_LIMIT, inflate: false }),
     asyncHandler(async (req, res) => {
       const db = getDb();
       const queue = await findProjectQueue(db, req.project!.id, req.params.queueName);
       if (req.header('Idempotency-Key') !== undefined) {
         throw new ApiError(400, 'Idempotency-Key is not supported on batch requests; set idempotency_key on each job');
       }
+      assertBatchSize(req.body);
       const body = batchSchema.parse(req.body);
       const { batchId, results } = await createJobBatch(
         db,

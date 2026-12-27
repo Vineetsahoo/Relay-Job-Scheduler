@@ -108,6 +108,10 @@ export function validateCron(expr: string, timezone = 'UTC'): CronValidation {
   return { ok: true };
 }
 
+/** Longest accepted cron expression and timezone name, and the cap of active templates per queue. */
+export const MAX_CRON_LENGTH = 128;
+export const MAX_TIMEZONE_LENGTH = 64;
+
 export interface MaterializeResult {
   created: number;
   deduped: number;
@@ -121,6 +125,14 @@ export interface MaterializeResult {
  */
 export async function materializeDue(db: Db, now: Date = new Date(), limit = 100): Promise<MaterializeResult> {
   const result: MaterializeResult = { created: 0, deduped: 0, errors: 0 };
+  // Templates stored before the length limit existed could make parsing expensive on every pass.
+  try {
+    await db
+      .collection('scheduled_jobs')
+      .updateMany({ is_active: true, $expr: { $gt: [{ $strLenCP: { $ifNull: ['$cron_expression', ''] } }, MAX_CRON_LENGTH] } }, { $set: { is_active: false } });
+  } catch (err) {
+    jobLog('template_error', { error: err });
+  }
   const templates = (await db
     .collection('scheduled_jobs')
     .find({ is_active: true, next_run_at: { $lte: now } }, { projection: { _id: 0 } })

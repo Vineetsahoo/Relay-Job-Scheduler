@@ -7,6 +7,9 @@ import { assertProjectAccess } from './projects';
 import { requiredQueryString } from '../utils/query';
 import { DEFAULT_TIMEOUT_MS } from '../core/constants';
 
+/** Upper bound of a queue's concurrency: one queue cannot be set to starve the others of a worker. */
+export const MAX_CONCURRENCY_LIMIT = 100;
+
 const router = Router();
 
 /** Throws 403 unless the user can access the project that owns this queue. */
@@ -30,8 +33,8 @@ const defaultTimeoutSchema = z.number().int().min(1).max(900);
 const createQueueSchema = z.object({
   project_id: z.string().uuid(),
   name: z.string().min(1).max(255),
-  priority: z.number().int().default(0),
-  concurrency_limit: z.number().int().min(1).default(5),
+  priority: z.number().int().min(-100).max(100).default(0),
+  concurrency_limit: z.number().int().min(1).max(MAX_CONCURRENCY_LIMIT).default(5),
   rate_limit: rateLimitSchema.nullable().default(null),
   default_timeout_seconds: defaultTimeoutSchema.default(DEFAULT_TIMEOUT_MS / 1000),
   retry_policy: z
@@ -199,8 +202,8 @@ router.get(
 
 const updateQueueSchema = z.object({
   name: z.string().min(1).max(255).optional(),
-  priority: z.number().int().optional(),
-  concurrency_limit: z.number().int().min(1).optional(),
+  priority: z.number().int().min(-100).max(100).optional(),
+  concurrency_limit: z.number().int().min(1).max(MAX_CONCURRENCY_LIMIT).optional(),
   is_paused: z.boolean().optional(),
   rate_limit: rateLimitSchema.nullable().optional(),
   default_timeout_seconds: defaultTimeoutSchema.optional(),

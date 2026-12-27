@@ -62,6 +62,22 @@ describe('api routes', () => {
     });
   });
 
+  describe('queue limits and batch size', () => {
+    it('rejects out-of-range priority and concurrency on create and update, and oversized batches', async () => {
+      const { project, queue, auth } = await setup();
+      const post = (over: Record<string, unknown>) =>
+        request(app).post('/api/queues').set(auth).send({ project_id: project.id, name: `q-${Math.random()}`, ...over });
+      expect((await post({ concurrency_limit: 101 })).status).toBe(400);
+      expect((await post({ priority: 101 })).status).toBe(400);
+      expect((await post({ concurrency_limit: 100, priority: 100 })).status).toBe(201);
+      expect((await request(app).patch(`/api/queues/${queue.id}`).set(auth).send({ concurrency_limit: 5000 })).status).toBe(400);
+      const jobs = new Array(1001).fill({ type: 'noop', payload: {} });
+      const res = await request(app).post('/api/jobs/batch').set(auth).send({ queue_id: queue.id, jobs });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/exceeds 1000/);
+    });
+  });
+
   describe('queue delete cascade', () => {
     it('refuses with 409 while a job is running, then deletes the queue with its cron templates and reservations', async () => {
       const { queue, auth } = await setup();

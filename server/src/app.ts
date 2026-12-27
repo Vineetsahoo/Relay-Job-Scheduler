@@ -111,7 +111,7 @@ export function createApp(cfg: AppConfig = config): Express {
   app.use(
     '/api',
     cors({ origin: (origin, cb) => cb(null, origin === cfg.dashboardOrigin) }),
-    express.json({ limit: '1mb' }),
+    express.json({ limit: '1mb', inflate: false }),
     (_req, res, next) => {
       res.setHeader('Cache-Control', 'no-store');
       next();

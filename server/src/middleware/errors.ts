@@ -1,11 +1,24 @@
 import { Request, Response, NextFunction } from 'express';
 import { ZodError } from 'zod';
 
+export const MAX_ERROR_DETAILS = 20;
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
     super(message);
     this.status = status;
+  }
+}
+
+/** Batches are limited to this many jobs (dashboard and /v1). */
+export const MAX_BATCH_JOBS = 1000;
+
+/** 400 for an oversized `jobs` array before zod validates (and describes) every element of it. */
+export function assertBatchSize(body: unknown): void {
+  const jobs = (body as { jobs?: unknown } | null | undefined)?.jobs;
+  if (Array.isArray(jobs) && jobs.length > MAX_BATCH_JOBS) {
+    throw new ApiError(400, `jobs exceeds ${MAX_BATCH_JOBS} items`);
   }
 }
 
@@ -20,7 +33,8 @@ export function errorHandler(err: any, req: Request, res: Response, next: NextFu
   if (err instanceof ZodError) {
     return res.status(400).json({
       error: 'Validation failed',
-      details: err.errors.map((e) => ({ path: e.path.join('.'), message: e.message })),
+      // Capped: an array of 1000 bad items must not produce a megabyte of error details.
+      details: err.errors.slice(0, MAX_ERROR_DETAILS).map((e) => ({ path: e.path.join('.'), message: e.message })),
     });
   }
 

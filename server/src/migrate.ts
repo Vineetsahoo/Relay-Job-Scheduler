@@ -9,7 +9,10 @@ async function main(): Promise<void> {
   // JWT secret that config validation insists on.
   const db = await connectDb(
     process.env.MONGODB_URI || 'mongodb://localhost:27017',
-    process.env.MONGODB_DB || 'job_scheduler'
+    process.env.MONGODB_DB || 'job_scheduler',
+    // Index builds and backfills on a large database can run far longer than the API's 30 s socket
+    // timeout; the migration must not be cut off half way.
+    { socketTimeoutMS: 0 }
   );
   // The signing secret backfill needs RELAY_ENCRYPTION_KEY; it is the only secret migrating uses.
   const rawKey = process.env.RELAY_ENCRYPTION_KEY;

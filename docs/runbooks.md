@@ -31,7 +31,7 @@ What the migration does (it is safe to run again):
 - Moves jobs in `claimed` back to `queued`. Jobs in `running` get an expired lease, so the reaper retries them within seconds.
 - Generates an encrypted signing secret for each project that has none. This needs `RELAY_ENCRYPTION_KEY`; without it the migration skips this step and logs a warning, and `http` jobs for those projects would be dead-lettered as `no_signing_secret`. Run it again with the key set. The secret itself is not shown anywhere after the migration. Open Settings and use **Rotate** to get one you can put in your receiver.
 - Discards v1 API keys. v1 keys were stored as plain text and never used for authentication. After the migration every project has no key, and you have to create a new one in Settings (shown once).
-- Writes schema version 3.
+- Writes the current schema version (4).
 
 After the upgrade:
 
@@ -41,7 +41,27 @@ After the upgrade:
 
 ### After any later upgrade
 
-Run the migration again. Compose does it for you on `up`. From source, run `npm run migrate` after pulling. A new version can add indexes, and the API and workers refuse to start until they exist. For example, schema v3 added the unique `{key_hash, window}` index the `/v1` rate limiter depends on, and a later build added `{queue_id, status}` on jobs (used by the metrics gauges) and a `queue_id` index on slot reservations. Building an index on a large `jobs` collection takes time; do it in a quiet period.
+Run the migration again. Compose does it for you on `up`. From source, run `npm run migrate` after pulling. A new version can add indexes, and the API and workers refuse to start until they exist. For example, schema v3 added the unique `{key_hash, window}` index the `/v1` rate limiter depends on, and a later build added `{queue_id, status}` on jobs (used by the metrics gauges) and a `queue_id` index on slot reservations. Schema v4 added `id` indexes (unique on slot reservations) and the job-list indexes `{queue_id, created_at}` and `{queue_id, status, created_at}`. Building an index on a large `jobs` collection takes time; do it in a quiet period.
+
+## Known limits
+
+These are understood trade-offs of this release, not bugs. Each has a workaround.
+
+- **Poll cost grows with the number of queues.** Every worker polls every queue each `POLL_INTERVAL_MS`, so thousands of queues (rather than hundreds) raise the idle load on MongoDB. Raise `POLL_INTERVAL_MS` or consolidate queues.
+- **No automatic retention.** Completed jobs, executions, logs, heartbeats and dead-letter entries are kept forever. Clean up by hand now and then, for example:
+  ```js
+  const cutoff = new Date(Date.now() - 30 * 86400e3);
+  db.jobs.deleteMany({ status: { $in: ['completed', 'cancelled'] }, completed_at: { $lt: cutoff } });
+  db.job_logs.deleteMany({ created_at: { $lt: cutoff } });
+  db.job_executions.deleteMany({ finished_at: { $lt: cutoff } });
+  db.worker_heartbeats.deleteMany({ created_at: { $lt: cutoff } });
+  ```
+  Delete the executions and logs of the jobs you delete, or they stay behind as orphans (the job's `id` is their `job_id`).
+- **The cron materializer handles up to 100 due templates per 15-second pass per worker.** Far more templates than that falling due in the same minute are caught up over the next passes (late, never lost, never twice).
+- **Orphan executions are not swept.** If a worker dies after the execution row is written but before the job is updated, the execution stays `running` until the reaper closes it as `lost` with the job. An execution without any job row stays as it is.
+- **The shutdown deadline is per stop, not absolute.** A worker stops waiting for jobs after 30 s, then aborts them; a stuck database call during shutdown can delay the exit up to the 40 s compose grace period, after which Docker kills the process and the reaper recovers its jobs.
+- **nginx does not rate limit.** The `/v1` per-key limit and the login limits are in the API; add `limit_req` in front if you expect abuse from unauthenticated clients.
+- **CI tests MongoDB 6.0 and 7.0, not 8.0.** 8.0 is expected to work; run the integration suite against it before relying on it.
 
 ## Slot drift
 

@@ -78,6 +78,31 @@ describe('api routes', () => {
     });
   });
 
+  describe('queue list and dead-letter list (no per-row lookups)', () => {
+    it('counts jobs per status in one pass and paginates the dead-letter list with job statuses', async () => {
+      const { project, queue, auth } = await setup();
+      await makeJob(db, queue.id, { status: 'queued' });
+      await makeJob(db, queue.id, { status: 'retrying' });
+      await makeJob(db, queue.id, { status: 'completed' });
+      const dead = await makeJob(db, queue.id, { status: 'dead_letter' });
+      const list = await request(app).get(`/api/queues?project_id=${project.id}`).set(auth);
+      expect(list.status).toBe(200);
+      expect(list.body.data[0]).toMatchObject({ queued_count: 2, completed_count: 1, dead_letter_count: 1, running_count: 0 });
+
+      const entries = Array.from({ length: 3 }, (_, i) => ({
+        id: `dl-${i}`, original_job_id: i === 0 ? dead.id : `gone-${i}`, queue_id: queue.id, type: 'noop', payload: {},
+        attempt_count: 1, last_error: 'x', moved_at: new Date(Date.now() - i * 1000),
+      }));
+      await db.collection('dead_letter_entries').insertMany(entries);
+      const page = await request(app).get(`/api/dead-letter?queue_id=${queue.id}&limit=2`).set(auth);
+      expect(page.status).toBe(200);
+      expect(page.body.data).toHaveLength(2);
+      expect(page.body.pagination).toMatchObject({ page: 1, limit: 2, total: 3, total_pages: 2 });
+      expect(page.body.data[0].current_job_status).toBe('dead_letter');
+      expect(page.body.data[1].current_job_status).toBe('unknown');
+    });
+  });
+
   describe('queue delete cascade', () => {
     it('refuses with 409 while a job is running, then deletes the queue with its cron templates and reservations', async () => {
       const { queue, auth } = await setup();

@@ -122,38 +122,45 @@ router.get(
       .sort({ priority: -1, created_at: 1 })
       .toArray();
 
-    // Attach per-queue job stats
-    const data = await Promise.all(
-      queues.map(async (q) => {
-        const [queuedCount, runningCount, completedCount, deadLetterCount] = await Promise.all([
-          db.collection('jobs').countDocuments({ queue_id: q.id, status: { $in: ['queued', 'retrying'] } }),
-          db.collection('jobs').countDocuments({ queue_id: q.id, status: { $in: ['claimed', 'running'] } }),
-          db.collection('jobs').countDocuments({ queue_id: q.id, status: 'completed' }),
-          db.collection('jobs').countDocuments({ queue_id: q.id, status: 'dead_letter' }),
-        ]);
+    // Per-queue job stats in one aggregate over the (queue_id, status) index, and the retry
+    // policies in one query, instead of five lookups per queue.
+    const queueIds = queues.map((q) => q.id as string);
+    const counted = await db
+      .collection('jobs')
+      .aggregate([
+        { $match: { queue_id: { $in: queueIds }, status: { $in: ['queued', 'retrying', 'claimed', 'running', 'completed', 'dead_letter'] } } },
+        { $group: { _id: { q: '$queue_id', s: '$status' }, n: { $sum: 1 } } },
+      ])
+      .toArray();
+    const counts = new Map<string, number>();
+    for (const c of counted) counts.set(`${c._id.q}|${c._id.s}`, c.n as number);
+    const countOf = (qid: string, ...statuses: string[]) => statuses.reduce((sum, st) => sum + (counts.get(`${qid}|${st}`) ?? 0), 0);
 
-        const retryPolicy = q.retry_policy_id
-          ? await db.collection('retry_policies').findOne({ id: q.retry_policy_id })
-          : null;
+    const policyIds = [...new Set(queues.map((q) => q.retry_policy_id).filter(Boolean))] as string[];
+    const policies = policyIds.length
+      ? await db.collection('retry_policies').find({ id: { $in: policyIds } }).toArray()
+      : [];
+    const policyById = new Map(policies.map((p) => [p.id as string, p]));
 
-        const { _id, ...queueData } = q as any;
-        return {
-          ...queueData,
-          ...(retryPolicy
-            ? {
-                strategy: retryPolicy.strategy,
-                base_delay_seconds: retryPolicy.base_delay_seconds,
-                max_delay_seconds: retryPolicy.max_delay_seconds,
-                max_attempts: retryPolicy.max_attempts,
-              }
-            : {}),
-          queued_count: queuedCount,
-          running_count: runningCount,
-          completed_count: completedCount,
-          dead_letter_count: deadLetterCount,
-        };
-      })
-    );
+    const data = queues.map((q) => {
+      const retryPolicy = q.retry_policy_id ? policyById.get(q.retry_policy_id as string) : undefined;
+      const { _id, ...queueData } = q as any;
+      return {
+        ...queueData,
+        ...(retryPolicy
+          ? {
+              strategy: retryPolicy.strategy,
+              base_delay_seconds: retryPolicy.base_delay_seconds,
+              max_delay_seconds: retryPolicy.max_delay_seconds,
+              max_attempts: retryPolicy.max_attempts,
+            }
+          : {}),
+        queued_count: countOf(q.id as string, 'queued', 'retrying'),
+        running_count: countOf(q.id as string, 'claimed', 'running'),
+        completed_count: countOf(q.id as string, 'completed'),
+        dead_letter_count: countOf(q.id as string, 'dead_letter'),
+      };
+    });
 
     res.json({ data });
   })

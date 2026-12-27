@@ -6,13 +6,14 @@ Relay is now a self-hosted HTTP job and cron scheduler with tested at-least-once
 
 ### Breaking changes
 
-- **Run `npm run migrate` before starting.** The database schema is now version 3. The API and workers exit at startup, and `/ready` answers 503, until the migration has run. Docker Compose runs it as a one-shot `migrate` service. Stop all v1 workers before migrating. See [docs/runbooks.md](docs/runbooks.md#upgrade-from-v1-to-v2).
+- **Run `npm run migrate` before starting.** The database schema is now version 4. The API and workers exit at startup, and `/ready` answers 503, until the migration has run. Docker Compose runs it as a one-shot `migrate` service. Stop all v1 workers before migrating. See [docs/runbooks.md](docs/runbooks.md#upgrade-from-v1-to-v2).
 - **Existing API keys are discarded.** v1 keys were stored in plain text and never checked by anything. After the migration each project has no key; create one in Settings. New keys look like `rk_live_...`, are shown once, and only their SHA-256 is stored.
 - **Two new required secrets:** `JWT_SECRET` (at least 32 bytes; there is no default any more) and `RELAY_ENCRYPTION_KEY` (base64, exactly 32 bytes). The processes refuse to start without them.
 - **`http_request` is deprecated.** It still runs, behind the SSRF guard, but it is unsigned, sends no body and retries every non-2xx response. Use the new `http` type.
 - **Redirects:** 301, 302 and 303 are no longer followed, because they turn a POST into a GET. 307 and 308 are followed, up to 3 hops, with the target checked again each time.
 - **Private targets are blocked by default.** Allow specific hosts with `RELAY_ALLOWED_HOSTS`, or everything private with `RELAY_ALLOW_PRIVATE_TARGETS=true` (link-local and metadata addresses stay blocked either way).
 - **Queue rate limits:** queues have an optional `rate_limit: { max, per_seconds }` that caps job starts per window. Queues without one behave as before.
+- **New limits:** queue `concurrency_limit` is at most 100 and queue `priority` is -100 to 100; cron expressions are at most 128 characters, timezones 64, and a queue may have 100 active schedules; batches are at most 1000 jobs (a 400 before validation). `GET /api/dead-letter` is paginated (`page`, `limit`; default 50, maximum 200) and its response gains `pagination`.
 - **Registration closes after the first user** (`ALLOW_REGISTRATION=true` default). `false` closes it, `always` keeps it open.
 - `/api/workers` requires the owner or admin role in some organization, and creating, rotating or revoking an API key or signing secret requires owner or admin.
 - `GET /api/projects/:id` no longer returns `api_key`; it returns `api_key_prefix` and `signing_secret_set`.
@@ -56,6 +57,10 @@ Relay is now a self-hosted HTTP job and cron scheduler with tested at-least-once
 - `/v1` resolves every id through its queue to the key's project, and a mismatch is a 404.
 - Login and registration rate limits, CORS limited to `DASHBOARD_ORIGIN`, `helmet`, request body limits, `/metrics` behind a token or loopback only.
 - Containers run read-only, as non-root, with all capabilities dropped.
+
+### Known limits
+
+Documented in [docs/runbooks.md](docs/runbooks.md#known-limits): polling cost grows with the number of queues, no automatic data retention (manual cleanup queries are given), the cron materializer budget of 100 templates per 15 s pass, no sweep of orphan executions, a per-stop (not absolute) shutdown deadline, no nginx rate limit, and CI covering MongoDB 6.0 and 7.0 only.
 
 ### Moved
 

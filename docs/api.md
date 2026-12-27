@@ -92,7 +92,7 @@ POST /api/queues
 }
 ```
 
-`rate_limit` is `{ max, per_seconds }` (integers, `max` 1 to 10000, `per_seconds` 1 to 3600) or `null` for no limit. It caps how many jobs may start per window, on top of `concurrency_limit`. `default_timeout_seconds` is 1 to 900 and defaults to 300. Both can be changed with `PATCH`.
+`concurrency_limit` is 1 to 100 and `priority` is -100 to 100. `rate_limit` is `{ max, per_seconds }` (integers, `max` 1 to 10000, `per_seconds` 1 to 3600) or `null` for no limit. It caps how many jobs may start per window, on top of `concurrency_limit`. `default_timeout_seconds` is 1 to 900 and defaults to 300. Both can be changed with `PATCH`.
 
 **Pause a queue:**
 ```json
@@ -195,7 +195,7 @@ GET /api/jobs?queue_id=uuid&status=failed&page=2&limit=20
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/api/dead-letter?queue_id=` | Permanently-failed jobs for a queue |
+| GET | `/api/dead-letter?queue_id=&page=&limit=` | Permanently-failed jobs for a queue, newest first. `limit` defaults to 50 (maximum 200); the response carries `pagination` |
 
 To retry one, call `POST /api/jobs/:original_job_id/retry` — the dashboard's
 "Retry" button on this page does exactly that.

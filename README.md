@@ -122,7 +122,7 @@ Statements about reliability are only worth something if they are tested, so her
 - CI builds the compose stack and runs `scripts/smoke.sh`: register, project, API key, queue, signed job to the echo receiver, status `completed`.
 - A chaos workflow, started by hand from the Actions tab, runs `scripts/chaos.ts`. It starts the API and three workers, creates 2000 jobs against a receiver with random latency, and `kill -9`s a worker every 5 seconds (replacing it each time). Afterwards it asserts the guarantees below. It is manual because a run takes up to 40 minutes.
 
-Result of CI run 51542619229 on the final commit (2000 jobs, 120 `kill -9`s of workers, one every 5 seconds). All 8 assertions passed.
+Result of CI run 52228778530 on the final commit (2000 jobs, 147 `kill -9`s of workers, one every 5 seconds). All 8 assertions passed.
 
 | Measure | Result |
 |---|---|
@@ -134,10 +134,10 @@ Result of CI run 51542619229 on the final commit (2000 jobs, 120 `kill -9`s of w
 | Jobs with more than one attempt | 193 |
 | Duplicate deliveries (acknowledged more than once) | 9 |
 | `running_count` and slot drift at the end | 0 (no settling needed) |
-| Create-to-complete latency | p50 20.9 s, p95 270 s |
-| Total run time | 609 s |
+| Create-to-complete latency | p50 33.1 s, p95 409.7 s |
+| Total run time | 748 s |
 
-The latency is high because a worker dies every 5 seconds, and a killed worker's attempt is only retried once its lease runs out. The lease is the job timeout plus 30 s counted from the last renewal, so with the default 300 s timeout that is up to about 5.5 minutes. The 9 duplicates are expected under at-least-once delivery; they are the reason the receiver has to dedupe. An earlier run (118 kills) caught a rare leak of the queue slot counter, which the reconcile pass now repairs; see [design-decisions.md](docs/design-decisions.md).
+The latency is high because a worker dies every 5 seconds, and a killed worker's attempt is only retried once its lease runs out. The lease is the job timeout plus 30 s counted from the last renewal, so with the default 300 s timeout that is up to about 5.5 minutes. The 13 duplicates are expected under at-least-once delivery; they are the reason the receiver has to dedupe. An earlier run (118 kills) caught a rare leak of the queue slot counter, which the reconcile pass now repairs; see [design-decisions.md](docs/design-decisions.md).
 
 What is not verified: there is no test on MongoDB older than 6.0, no multi-node cluster failover test, and the dashboard has no automated tests beyond lint and build.
 

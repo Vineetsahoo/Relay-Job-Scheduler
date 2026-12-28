@@ -130,9 +130,9 @@ Result of CI run 52228778530 on the final commit (2000 jobs, 147 `kill -9`s of w
 | Jobs dead-lettered | 0 |
 | Jobs lost | 0 |
 | Jobs completed without a 2xx at the receiver | 0 |
-| Executions recovered by the reaper after a kill | 10 |
-| Jobs with more than one attempt | 193 |
-| Duplicate deliveries (acknowledged more than once) | 9 |
+| Executions recovered by the reaper after a kill | 14 |
+| Jobs with more than one attempt | 197 |
+| Duplicate deliveries (acknowledged more than once) | 13 |
 | `running_count` and slot drift at the end | 0 (no settling needed) |
 | Create-to-complete latency | p50 33.1 s, p95 409.7 s |
 | Total run time | 748 s |

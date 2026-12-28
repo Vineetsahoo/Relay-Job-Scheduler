@@ -6,6 +6,8 @@ import { Queue, DeadLetterEntry } from '../api/types';
 import { relativeTime } from '../components/StatusUI';
 import { ProjectSwitcher } from '../components/ProjectSwitcher';
 
+const PAGE_SIZE = 50;
+
 export function DeadLetterPage() {
   const { activeProject } = useProjects();
   const navigate = useNavigate();
@@ -14,6 +16,8 @@ export function DeadLetterPage() {
   const [entries, setEntries] = useState<DeadLetterEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [purging, setPurging] = useState(false);
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
 
   // Load queues when project changes
   useEffect(() => {
@@ -28,8 +32,11 @@ export function DeadLetterPage() {
     if (!queueId) return;
     setLoading(true);
     try {
-      const res = await api.get(`/api/dead-letter?queue_id=${queueId}`);
+      const res = await api.get(`/api/dead-letter?queue_id=${queueId}&page=${page}&limit=${PAGE_SIZE}`);
       setEntries(res.data);
+      setTotal(res.pagination?.total ?? res.data.length);
+      // The last entry of the last page was removed: step back to a page that exists.
+      if (res.data.length === 0 && page > 1) setPage(page - 1);
     } finally {
       setLoading(false);
     }
@@ -40,26 +47,35 @@ export function DeadLetterPage() {
     const interval = setInterval(load, 5000);
     return () => clearInterval(interval);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queueId]);
+  }, [queueId, page]);
+
+  function chooseQueue(id: string) {
+    setPage(1);
+    setQueueId(id);
+  }
 
   async function retryEntry(entry: DeadLetterEntry) {
     await api.post(`/api/jobs/${entry.original_job_id}/retry`);
     // Optimistic remove — the server deletes the DLQ entry on retry
     setEntries((prev) => prev.filter((e) => e.id !== entry.id));
+    setTotal((t) => Math.max(0, t - 1));
   }
 
   async function discardEntry(entryId: string) {
     await api.del(`/api/dead-letter/${entryId}`);
     setEntries((prev) => prev.filter((e) => e.id !== entryId));
+    setTotal((t) => Math.max(0, t - 1));
   }
 
   async function purgeAll() {
     if (!queueId) return;
-    if (!confirm(`Permanently delete all ${entries.length} dead letter entries for this queue? This cannot be undone.`)) return;
+    if (!confirm(`Permanently delete all ${total} dead letter entries (not only this page) for this queue? This cannot be undone.`)) return;
     setPurging(true);
     try {
       await api.del(`/api/dead-letter?queue_id=${queueId}`);
       setEntries([]);
+      setTotal(0);
+      setPage(1);
     } finally {
       setPurging(false);
     }
@@ -83,7 +99,7 @@ export function DeadLetterPage() {
           {queues.length > 0 && (
             <select
               value={queueId}
-              onChange={(e) => setQueueId(e.target.value)}
+              onChange={(e) => chooseQueue(e.target.value)}
               style={{ width: 180, borderRadius: 'var(--radius-pill)', fontWeight: 600 }}
             >
               {queues.map((q) => (
@@ -137,14 +153,14 @@ export function DeadLetterPage() {
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
           <div style={{ fontWeight: 700, fontSize: 14 }}>
             <span style={{ color: 'var(--danger)', marginRight: 6 }}>●</span>
-            {entries.length} permanently failed job{entries.length !== 1 ? 's' : ''}
+            {total} permanently failed job{total !== 1 ? 's' : ''}
           </div>
           <button
             className="btn btn-sm btn-danger"
             onClick={purgeAll}
             disabled={purging}
           >
-            {purging ? 'Purging…' : `Purge all (${entries.length})`}
+            {purging ? 'Purging…' : `Purge all (${total})`}
           </button>
         </div>
       )}
@@ -263,6 +279,20 @@ export function DeadLetterPage() {
               })}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {total > PAGE_SIZE && (
+        <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 12, marginTop: 14 }}>
+          <button className="btn btn-sm" onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={page <= 1 || loading}>
+            Prev
+          </button>
+          <span className="text-secondary" style={{ fontSize: 13 }}>
+            Page {page} of {Math.ceil(total / PAGE_SIZE)}
+          </span>
+          <button className="btn btn-sm" onClick={() => setPage((p) => p + 1)} disabled={page >= Math.ceil(total / PAGE_SIZE) || loading}>
+            Next
+          </button>
         </div>
       )}
     </div>

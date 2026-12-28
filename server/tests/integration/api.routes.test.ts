@@ -62,6 +62,20 @@ describe('api routes', () => {
     });
   });
 
+  describe('compressed request bodies', () => {
+    it('refuses a gzip-encoded JSON body with 415 (inflate is off)', async () => {
+      const { project, auth } = await setup();
+      const res = await request(app)
+        .post('/api/queues')
+        .set(auth)
+        .set('Content-Encoding', 'gzip')
+        .set('Content-Type', 'application/json')
+        .send(Buffer.from(JSON.stringify({ project_id: project.id, name: 'zipped' })));
+      expect(res.status).toBe(415);
+      expect(res.body).toEqual({ error: 'Content-Encoding not supported' });
+    });
+  });
+
   describe('queue limits and batch size', () => {
     it('rejects out-of-range priority and concurrency on create and update, and oversized batches', async () => {
       const { project, queue, auth } = await setup();

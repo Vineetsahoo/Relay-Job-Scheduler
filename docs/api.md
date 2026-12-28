@@ -23,6 +23,7 @@ or, for validation errors:
 ```json
 { "error": "Validation failed", "details": [{ "path": "email", "message": "Invalid email" }] }
 ```
+Request bodies must be plain JSON: a `Content-Encoding: gzip` or `deflate` request is refused with `415 { "error": "Content-Encoding not supported" }`. Validation `details` list at most 20 problems.
 
 ---
 

@@ -57,3 +57,16 @@ describe('schedule limits', () => {
     expect((calls[0][1] as any).$set).toEqual({ is_active: false });
   });
 });
+
+describe('errorHandler body-parser errors', () => {
+  const run = (err: unknown) => {
+    let status = 0;
+    let body: any;
+    const res: any = { status: (c: number) => { status = c; return res; }, json: (b: unknown) => { body = b; return res; } };
+    errorHandler(err, {} as any, res, () => undefined);
+    return { status, body };
+  };
+  it('answers 415 JSON for an unsupported Content-Encoding instead of a 500', () => {
+    expect(run({ type: 'encoding.unsupported', status: 415 })).toEqual({ status: 415, body: { error: 'Content-Encoding not supported' } });
+  });
+});

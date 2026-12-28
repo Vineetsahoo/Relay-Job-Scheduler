@@ -46,6 +46,9 @@ export function errorHandler(err: any, req: Request, res: Response, next: NextFu
   if (err?.type === 'entity.too.large') return res.status(413).json({ error: 'Request body too large' });
   if (err?.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON body' });
 
+  // express.json runs with inflate:false, so a gzip/deflate request body is refused here, not decoded.
+  if (err?.type === 'encoding.unsupported') return res.status(415).json({ error: 'Content-Encoding not supported' });
+
   console.error('Unhandled error:', err);
   return res.status(500).json({ error: 'Internal server error' });
 }

@@ -13,6 +13,7 @@ Relay is now a self-hosted HTTP job and cron scheduler with tested at-least-once
 - **Redirects:** 301, 302 and 303 are no longer followed, because they turn a POST into a GET. 307 and 308 are followed, up to 3 hops, with the target checked again each time.
 - **Private targets are blocked by default.** Allow specific hosts with `RELAY_ALLOWED_HOSTS`, or everything private with `RELAY_ALLOW_PRIVATE_TARGETS=true` (link-local and metadata addresses stay blocked either way).
 - **Queue rate limits:** queues have an optional `rate_limit: { max, per_seconds }` that caps job starts per window. Queues without one behave as before.
+- **Compressed request bodies are not accepted:** a request with `Content-Encoding: gzip` (or deflate) gets `415 { "error": "Content-Encoding not supported" }`. Send plain JSON. Responses are unaffected.
 - **New limits:** queue `concurrency_limit` is at most 100 and queue `priority` is -100 to 100; cron expressions are at most 128 characters, timezones 64, and a queue may have 100 active schedules; batches are at most 1000 jobs (a 400 before validation). `GET /api/dead-letter` is paginated (`page`, `limit`; default 50, maximum 200) and its response gains `pagination`.
 - **Registration closes after the first user** (`ALLOW_REGISTRATION=true` default). `false` closes it, `always` keeps it open.
 - `/api/workers` requires the owner or admin role in some organization, and creating, rotating or revoking an API key or signing secret requires owner or admin.

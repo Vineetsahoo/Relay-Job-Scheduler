@@ -7,6 +7,9 @@ import { assertProjectAccess } from './projects';
 import { requiredQueryString } from '../utils/query';
 import { DEFAULT_TIMEOUT_MS } from '../core/constants';
 
+/** Upper bound of a queue's concurrency: one queue cannot be set to starve the others of a worker. */
+export const MAX_CONCURRENCY_LIMIT = 100;
+
 const router = Router();
 
 /** Throws 403 unless the user can access the project that owns this queue. */
@@ -30,8 +33,8 @@ const defaultTimeoutSchema = z.number().int().min(1).max(900);
 const createQueueSchema = z.object({
   project_id: z.string().uuid(),
   name: z.string().min(1).max(255),
-  priority: z.number().int().default(0),
-  concurrency_limit: z.number().int().min(1).default(5),
+  priority: z.number().int().min(-100).max(100).default(0),
+  concurrency_limit: z.number().int().min(1).max(MAX_CONCURRENCY_LIMIT).default(5),
   rate_limit: rateLimitSchema.nullable().default(null),
   default_timeout_seconds: defaultTimeoutSchema.default(DEFAULT_TIMEOUT_MS / 1000),
   retry_policy: z
@@ -119,38 +122,45 @@ router.get(
       .sort({ priority: -1, created_at: 1 })
       .toArray();
 
-    // Attach per-queue job stats
-    const data = await Promise.all(
-      queues.map(async (q) => {
-        const [queuedCount, runningCount, completedCount, deadLetterCount] = await Promise.all([
-          db.collection('jobs').countDocuments({ queue_id: q.id, status: { $in: ['queued', 'retrying'] } }),
-          db.collection('jobs').countDocuments({ queue_id: q.id, status: { $in: ['claimed', 'running'] } }),
-          db.collection('jobs').countDocuments({ queue_id: q.id, status: 'completed' }),
-          db.collection('jobs').countDocuments({ queue_id: q.id, status: 'dead_letter' }),
-        ]);
+    // Per-queue job stats in one aggregate over the (queue_id, status) index, and the retry
+    // policies in one query, instead of five lookups per queue.
+    const queueIds = queues.map((q) => q.id as string);
+    const counted = await db
+      .collection('jobs')
+      .aggregate([
+        { $match: { queue_id: { $in: queueIds }, status: { $in: ['queued', 'retrying', 'claimed', 'running', 'completed', 'dead_letter'] } } },
+        { $group: { _id: { q: '$queue_id', s: '$status' }, n: { $sum: 1 } } },
+      ])
+      .toArray();
+    const counts = new Map<string, number>();
+    for (const c of counted) counts.set(`${c._id.q}|${c._id.s}`, c.n as number);
+    const countOf = (qid: string, ...statuses: string[]) => statuses.reduce((sum, st) => sum + (counts.get(`${qid}|${st}`) ?? 0), 0);
 
-        const retryPolicy = q.retry_policy_id
-          ? await db.collection('retry_policies').findOne({ id: q.retry_policy_id })
-          : null;
+    const policyIds = [...new Set(queues.map((q) => q.retry_policy_id).filter(Boolean))] as string[];
+    const policies = policyIds.length
+      ? await db.collection('retry_policies').find({ id: { $in: policyIds } }).toArray()
+      : [];
+    const policyById = new Map(policies.map((p) => [p.id as string, p]));
 
-        const { _id, ...queueData } = q as any;
-        return {
-          ...queueData,
-          ...(retryPolicy
-            ? {
-                strategy: retryPolicy.strategy,
-                base_delay_seconds: retryPolicy.base_delay_seconds,
-                max_delay_seconds: retryPolicy.max_delay_seconds,
-                max_attempts: retryPolicy.max_attempts,
-              }
-            : {}),
-          queued_count: queuedCount,
-          running_count: runningCount,
-          completed_count: completedCount,
-          dead_letter_count: deadLetterCount,
-        };
-      })
-    );
+    const data = queues.map((q) => {
+      const retryPolicy = q.retry_policy_id ? policyById.get(q.retry_policy_id as string) : undefined;
+      const { _id, ...queueData } = q as any;
+      return {
+        ...queueData,
+        ...(retryPolicy
+          ? {
+              strategy: retryPolicy.strategy,
+              base_delay_seconds: retryPolicy.base_delay_seconds,
+              max_delay_seconds: retryPolicy.max_delay_seconds,
+              max_attempts: retryPolicy.max_attempts,
+            }
+          : {}),
+        queued_count: countOf(q.id as string, 'queued', 'retrying'),
+        running_count: countOf(q.id as string, 'claimed', 'running'),
+        completed_count: countOf(q.id as string, 'completed'),
+        dead_letter_count: countOf(q.id as string, 'dead_letter'),
+      };
+    });
 
     res.json({ data });
   })
@@ -199,8 +209,8 @@ router.get(
 
 const updateQueueSchema = z.object({
   name: z.string().min(1).max(255).optional(),
-  priority: z.number().int().optional(),
-  concurrency_limit: z.number().int().min(1).optional(),
+  priority: z.number().int().min(-100).max(100).optional(),
+  concurrency_limit: z.number().int().min(1).max(MAX_CONCURRENCY_LIMIT).optional(),
   is_paused: z.boolean().optional(),
   rate_limit: rateLimitSchema.nullable().optional(),
   default_timeout_seconds: defaultTimeoutSchema.optional(),
@@ -241,7 +251,18 @@ router.delete(
   asyncHandler(async (req, res) => {
     await assertQueueAccess(req.user!.id, req.params.id);
     const db = getDb();
-    await db.collection('queues').deleteOne({ id: req.params.id });
+    const id = req.params.id;
+    // A running job still has a worker behind it; deleting its queue would orphan the slot and the attempt.
+    if (await db.collection('jobs').findOne({ queue_id: id, status: 'running' }, { projection: { _id: 1 } })) {
+      throw new ApiError(409, 'Queue has running jobs; cancel them or wait for them to finish before deleting it');
+    }
+    // Queue first, so nothing can be claimed or materialized for it any more, then its dependents:
+    // cron templates (they would otherwise keep creating jobs for a queue that no longer exists),
+    // slot reservations and the reconcile audit.
+    await db.collection('queues').deleteOne({ id });
+    await db.collection('scheduled_jobs').deleteMany({ queue_id: id });
+    await db.collection('queue_slot_reservations').deleteMany({ queue_id: id });
+    await db.collection('slot_audits').deleteOne({ _id: id as any });
     res.status(204).send();
   })
 );

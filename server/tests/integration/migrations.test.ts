@@ -263,30 +263,33 @@ describe('indexes and migrations', () => {
     expect(await snapshot()).toEqual(first);
   });
 
-  it('writes meta.schema_version = 3', async () => {
-    expect(SCHEMA_VERSION).toBe(3);
+  it('writes meta.schema_version = 4', async () => {
+    expect(SCHEMA_VERSION).toBe(4);
     await expect(assertSchemaVersion(db)).rejects.toThrow(
-      'Database schema is v1 but this build needs v3; run "npm run migrate" first (stop all workers from older builds before migrating)'
+      'Database schema is v1 but this build needs v4; run "npm run migrate" first (stop all workers from older builds before migrating)'
     );
     await runMigrations(db);
     await expect(assertSchemaVersion(db)).resolves.toBeUndefined();
-    expect(await db.collection('meta').findOne({ key: 'schema_version' })).toMatchObject({ value: 3 });
+    expect(await db.collection('meta').findOne({ key: 'schema_version' })).toMatchObject({ value: 4 });
   });
 
-  it('a v2 database is refused until migrate builds the v3 indexes (rate_windows unique, id lookups)', async () => {
+  it('a v2 database is refused until migrate builds the newer indexes (rate_windows unique, id lookups)', async () => {
     await db.collection('meta').insertOne({ key: 'schema_version', value: 2 });
-    await expect(assertSchemaVersion(db)).rejects.toThrow(/schema is v2 but this build needs v3; run "npm run migrate"/);
+    await expect(assertSchemaVersion(db)).rejects.toThrow(/schema is v2 but this build needs v4; run "npm run migrate"/);
     expect(await indexByKey('rate_windows', { key_hash: 1, window: 1 })).toBeUndefined();
 
     await runMigrations(db);
     await expect(assertSchemaVersion(db)).resolves.toBeUndefined();
     expect((await indexByKey('rate_windows', { key_hash: 1, window: 1 }))?.unique).toBe(true);
-    for (const c of ['jobs', 'queues', 'projects', 'organizations', 'scheduled_jobs']) {
+    for (const c of ['jobs', 'queues', 'projects', 'organizations', 'scheduled_jobs', 'job_executions', 'workers', 'dead_letter_entries', 'retry_policies']) {
       expect(await indexByKey(c, { id: 1 })).toBeDefined();
     }
+    expect((await indexByKey('queue_slot_reservations', { id: 1 }))?.unique).toBe(true);
+    expect(await indexByKey('jobs', { queue_id: 1, created_at: -1 })).toBeDefined();
+    expect(await indexByKey('jobs', { queue_id: 1, status: 1, created_at: -1 })).toBeDefined();
     // Running it again changes nothing.
     await runMigrations(db);
-    expect(await db.collection('meta').findOne({ key: 'schema_version' })).toMatchObject({ value: 3 });
+    expect(await db.collection('meta').findOne({ key: 'schema_version' })).toMatchObject({ value: 4 });
   });
 
   it('duplicate legacy ids cannot fail the migration (the id indexes are not unique)', async () => {

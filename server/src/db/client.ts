@@ -12,10 +12,10 @@ export const MONGO_TIMEOUTS = { serverSelectionTimeoutMS: 10_000, connectTimeout
 let client: MongoClient | undefined;
 let db: Db | undefined;
 
-export async function connectDb(uri?: string, dbName?: string): Promise<Db> {
+export async function connectDb(uri?: string, dbName?: string, options: { socketTimeoutMS?: number } = {}): Promise<Db> {
   if (client && db) return db; // already connected
   const name = dbName ?? config.mongoDb;
-  const c = new MongoClient(uri ?? config.mongoUri, { ...MONGO_TIMEOUTS });
+  const c = new MongoClient(uri ?? config.mongoUri, { ...MONGO_TIMEOUTS, ...options });
   await c.connect();
   client = c;
   db = c.db(name);

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../db/client';
-import { asyncHandler, ApiError } from '../middleware/errors';
+import { asyncHandler, ApiError, assertBatchSize } from '../middleware/errors';
 import { assertQueueAccess } from './queues';
 import {
   createJob,
@@ -11,7 +11,7 @@ import {
   runAtXorDelay,
   MAX_START_DELAY_SECONDS,
 } from '../core/jobRequest';
-import { buildScheduleDoc } from '../core/schedules';
+import { assertTemplateCapacity, buildScheduleDoc } from '../core/schedules';
 import {
   toPublicJob,
   toPublicExecution,
@@ -91,6 +91,7 @@ const batchJobSchema = z.object({
 router.post(
   '/batch',
   asyncHandler(async (req, res) => {
+    assertBatchSize(req.body);
     const body = batchJobSchema.parse(req.body);
     await assertQueueAccess(req.user!.id, body.queue_id);
 
@@ -117,8 +118,8 @@ router.post(
 const recurringSchema = z.object({
   queue_id: z.string().uuid(),
   name: z.string().min(1).max(255),
-  cron_expression: z.string().min(1),
-  timezone: z.string().min(1).default('UTC'),
+  cron_expression: z.string().min(1).max(128),
+  timezone: z.string().min(1).max(64).default('UTC'),
   priority: z.number().int().optional(),
   retry: retrySchema.optional(),
   job_type: z.string().min(1).max(100),
@@ -130,6 +131,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const body = recurringSchema.parse(req.body);
     await assertQueueAccess(req.user!.id, body.queue_id);
+    await assertTemplateCapacity(getDb(), body.queue_id);
 
     const scheduledJob = buildScheduleDoc({
       queueId: body.queue_id,
@@ -175,6 +177,7 @@ router.patch(
     const existing = await db.collection('scheduled_jobs').findOne({ id: req.params.id });
     if (!existing) throw new ApiError(404, 'Scheduled job not found');
     await assertQueueAccess(req.user!.id, existing.queue_id as string);
+    if (body.is_active && !existing.is_active) await assertTemplateCapacity(db, existing.queue_id as string);
 
     const result = await db
       .collection('scheduled_jobs')

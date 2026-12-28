@@ -46,6 +46,7 @@ export const metrics = {
   }),
   retries: new Counter({ name: 'relay_retries_total', help: 'Attempts that ended in a scheduled retry.', labelNames: ['queue'], registers: reg }),
   deadLetter: new Counter({ name: 'relay_dead_letter_total', help: 'Jobs moved to the dead letter queue.', labelNames: ['queue', 'reason'], registers: reg }),
+  reapErrors: new Counter({ name: 'relay_reap_errors_total', help: 'Errors in a maintenance step or for one job inside it (the step continues).', labelNames: ['step'], registers: reg }),
   leasesReaped: new Counter({ name: 'relay_leases_reaped_total', help: 'Expired leases reaped.', registers: reg }),
   leaseRenewalErrors: new Counter({ name: 'relay_lease_renewal_errors_total', help: 'Lease renewal problems by kind.', labelNames: ['kind'], registers: reg }),
   releases: new Counter({ name: 'relay_release_total', help: 'Attempts released back to the queue (shutdown).', registers: reg }),

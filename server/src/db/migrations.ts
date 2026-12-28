@@ -6,11 +6,14 @@ import { generateSigningSecret } from '../security/apiKeys';
 
 /**
  * v2: leases, fences, slots, signing secrets. v3: the indexes the /v1 API relies on (the unique
- * rate_windows {key_hash, window} counter and the `id` lookups). The v2 to v3 step is
- * ensureIndexes, which runMigrations always runs, so a database stamped v2 is refused by
+ * rate_windows {key_hash, window} counter and the `id` lookups). v4: `id` indexes on
+ * job_executions, queue_slot_reservations (unique), workers, dead_letter_entries and retry_policies,
+ * the per-queue reservation index, and the job-list indexes {queue_id, created_at} and
+ * {queue_id, status, created_at}. The v2 to v3 and v3 to v4 steps are ensureIndexes, which
+ * runMigrations always runs, so a database stamped with an older version is refused by
  * assertSchemaVersion (and /ready) until `npm run migrate` has built them.
  */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export interface MigrationReport {
   duplicatesCleared: number;
@@ -205,7 +208,7 @@ async function backfillSigningSecrets(db: Db, key: Buffer): Promise<number> {
 }
 
 /**
- * Upgrades a database to the current schema (v1 to v2 data steps, v2 to v3 indexes). Idempotent. All v1 workers must be
+ * Upgrades a database to the current schema (v1 to v2 data steps, v2 to v4 indexes). Idempotent. All v1 workers must be
  * stopped first (R2). No multi-document transactions are used: every step is
  * safe to repeat.
  */

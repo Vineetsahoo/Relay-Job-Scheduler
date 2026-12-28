@@ -198,70 +198,72 @@ export function AuthPage() {
             </p>
           </div>
 
-          {/* ── Demo admin banner ── */}
-          <div style={{
-            marginBottom: 24,
-            borderRadius: 14,
-            border: '1px solid rgba(155,89,245,0.28)',
-            background: 'linear-gradient(135deg, rgba(124,58,237,0.12) 0%, rgba(168,85,247,0.07) 100%)',
-            padding: '14px 16px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 14,
-          }}>
-            {/* Icon */}
+          {/* ── Demo admin banner: development builds only (the demo login exists only after `npm run seed`) ── */}
+          {import.meta.env.DEV && (
             <div style={{
-              width: 38, height: 38, borderRadius: 10, flexShrink: 0,
-              background: 'linear-gradient(135deg, rgba(155,89,245,0.35) 0%, rgba(224,64,160,0.25) 100%)',
-              border: '1px solid rgba(155,89,245,0.3)',
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
+              marginBottom: 24,
+              borderRadius: 14,
+              border: '1px solid rgba(155,89,245,0.28)',
+              background: 'linear-gradient(135deg, rgba(124,58,237,0.12) 0%, rgba(168,85,247,0.07) 100%)',
+              padding: '14px 16px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 14,
             }}>
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#c471f5" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <circle cx="12" cy="8" r="4"/>
-                <path d="M6 20v-1a6 6 0 0 1 12 0v1"/>
-                <path d="M18 14l1.5 1.5L22 13"/>
-              </svg>
-            </div>
-
-            {/* Text */}
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: '#c471f5', marginBottom: 4 }}>
-                Admin demo
+              {/* Icon */}
+              <div style={{
+                width: 38, height: 38, borderRadius: 10, flexShrink: 0,
+                background: 'linear-gradient(135deg, rgba(155,89,245,0.35) 0%, rgba(224,64,160,0.25) 100%)',
+                border: '1px solid rgba(155,89,245,0.3)',
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+              }}>
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#c471f5" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="12" cy="8" r="4"/>
+                  <path d="M6 20v-1a6 6 0 0 1 12 0v1"/>
+                  <path d="M18 14l1.5 1.5L22 13"/>
+                </svg>
               </div>
-              <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-                <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, background: 'rgba(155,89,245,0.1)', padding: '1px 5px', borderRadius: 4, color: 'var(--text-primary)' }}>
-                  {DEMO_CREDENTIALS.email}
-                </code>
-                {' · '}
-                <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, background: 'rgba(155,89,245,0.1)', padding: '1px 5px', borderRadius: 4, color: 'var(--text-primary)' }}>
-                  {DEMO_CREDENTIALS.password}
-                </code>
-              </div>
-            </div>
 
-            {/* CTA */}
-            <button
-              type="button"
-              onClick={handleDemoLogin}
-              disabled={loading}
-              style={{
-                flexShrink: 0,
-                padding: '8px 16px',
-                fontSize: 12, fontWeight: 700,
-                borderRadius: 10,
-                background: 'linear-gradient(135deg, rgba(155,89,245,0.5) 0%, rgba(224,64,160,0.35) 100%)',
-                border: '1px solid rgba(155,89,245,0.4)',
-                color: '#fff',
-                cursor: loading ? 'not-allowed' : 'pointer',
-                opacity: loading ? 0.6 : 1,
-                whiteSpace: 'nowrap',
-                transition: 'all 0.15s',
-                letterSpacing: '0.02em',
-              }}
-            >
-              {loading ? '…' : '⚡ Try it'}
-            </button>
-          </div>
+              {/* Text */}
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: '#c471f5', marginBottom: 4 }}>
+                  Admin demo
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                  <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, background: 'rgba(155,89,245,0.1)', padding: '1px 5px', borderRadius: 4, color: 'var(--text-primary)' }}>
+                    {DEMO_CREDENTIALS.email}
+                  </code>
+                  {' · '}
+                  <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, background: 'rgba(155,89,245,0.1)', padding: '1px 5px', borderRadius: 4, color: 'var(--text-primary)' }}>
+                    {DEMO_CREDENTIALS.password}
+                  </code>
+                </div>
+              </div>
+
+              {/* CTA */}
+              <button
+                type="button"
+                onClick={handleDemoLogin}
+                disabled={loading}
+                style={{
+                  flexShrink: 0,
+                  padding: '8px 16px',
+                  fontSize: 12, fontWeight: 700,
+                  borderRadius: 10,
+                  background: 'linear-gradient(135deg, rgba(155,89,245,0.5) 0%, rgba(224,64,160,0.35) 100%)',
+                  border: '1px solid rgba(155,89,245,0.4)',
+                  color: '#fff',
+                  cursor: loading ? 'not-allowed' : 'pointer',
+                  opacity: loading ? 0.6 : 1,
+                  whiteSpace: 'nowrap',
+                  transition: 'all 0.15s',
+                  letterSpacing: '0.02em',
+                }}
+              >
+                {loading ? '…' : '⚡ Try it'}
+              </button>
+            </div>
+          )}
 
           {/* Divider */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 24 }}>

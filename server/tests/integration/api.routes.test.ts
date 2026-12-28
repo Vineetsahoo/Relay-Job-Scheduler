@@ -62,6 +62,81 @@ describe('api routes', () => {
     });
   });
 
+  describe('compressed request bodies', () => {
+    it('refuses a gzip-encoded JSON body with 415 (inflate is off)', async () => {
+      const { project, auth } = await setup();
+      const res = await request(app)
+        .post('/api/queues')
+        .set(auth)
+        .set('Content-Encoding', 'gzip')
+        .set('Content-Type', 'application/json')
+        .send(Buffer.from(JSON.stringify({ project_id: project.id, name: 'zipped' })));
+      expect(res.status).toBe(415);
+      expect(res.body).toEqual({ error: 'Content-Encoding not supported' });
+    });
+  });
+
+  describe('queue limits and batch size', () => {
+    it('rejects out-of-range priority and concurrency on create and update, and oversized batches', async () => {
+      const { project, queue, auth } = await setup();
+      const post = (over: Record<string, unknown>) =>
+        request(app).post('/api/queues').set(auth).send({ project_id: project.id, name: `q-${Math.random()}`, ...over });
+      expect((await post({ concurrency_limit: 101 })).status).toBe(400);
+      expect((await post({ priority: 101 })).status).toBe(400);
+      expect((await post({ concurrency_limit: 100, priority: 100 })).status).toBe(201);
+      expect((await request(app).patch(`/api/queues/${queue.id}`).set(auth).send({ concurrency_limit: 5000 })).status).toBe(400);
+      const jobs = new Array(1001).fill({ type: 'noop', payload: {} });
+      const res = await request(app).post('/api/jobs/batch').set(auth).send({ queue_id: queue.id, jobs });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/exceeds 1000/);
+    });
+  });
+
+  describe('queue list and dead-letter list (no per-row lookups)', () => {
+    it('counts jobs per status in one pass and paginates the dead-letter list with job statuses', async () => {
+      const { project, queue, auth } = await setup();
+      await makeJob(db, queue.id, { status: 'queued' });
+      await makeJob(db, queue.id, { status: 'retrying' });
+      await makeJob(db, queue.id, { status: 'completed' });
+      const dead = await makeJob(db, queue.id, { status: 'dead_letter' });
+      const list = await request(app).get(`/api/queues?project_id=${project.id}`).set(auth);
+      expect(list.status).toBe(200);
+      expect(list.body.data[0]).toMatchObject({ queued_count: 2, completed_count: 1, dead_letter_count: 1, running_count: 0 });
+
+      const entries = Array.from({ length: 3 }, (_, i) => ({
+        id: `dl-${i}`, original_job_id: i === 0 ? dead.id : `gone-${i}`, queue_id: queue.id, type: 'noop', payload: {},
+        attempt_count: 1, last_error: 'x', moved_at: new Date(Date.now() - i * 1000),
+      }));
+      await db.collection('dead_letter_entries').insertMany(entries);
+      const page = await request(app).get(`/api/dead-letter?queue_id=${queue.id}&limit=2`).set(auth);
+      expect(page.status).toBe(200);
+      expect(page.body.data).toHaveLength(2);
+      expect(page.body.pagination).toMatchObject({ page: 1, limit: 2, total: 3, total_pages: 2 });
+      expect(page.body.data[0].current_job_status).toBe('dead_letter');
+      expect(page.body.data[1].current_job_status).toBe('unknown');
+    });
+  });
+
+  describe('queue delete cascade', () => {
+    it('refuses with 409 while a job is running, then deletes the queue with its cron templates and reservations', async () => {
+      const { queue, auth } = await setup();
+      const running = await makeJob(db, queue.id, { status: 'running', fence: 1 });
+      await db.collection('scheduled_jobs').insertOne({
+        id: 'tpl-1', queue_id: queue.id, name: 't', cron_expression: '* * * * *', timezone: 'UTC', job_type: 'noop',
+        payload: {}, is_active: true, last_run_at: null, next_run_at: new Date(), created_at: new Date(),
+      });
+      await db.collection('queue_slot_reservations').insertOne({ id: 'r1', queue_id: queue.id, worker_id: 'w', job_id: running.id, reserved_at: new Date() });
+      expect((await request(app).delete(`/api/queues/${queue.id}`).set(auth)).status).toBe(409);
+      expect(await db.collection('queues').countDocuments({ id: queue.id })).toBe(1);
+
+      await db.collection('jobs').updateOne({ id: running.id }, { $set: { status: 'completed' } });
+      expect((await request(app).delete(`/api/queues/${queue.id}`).set(auth)).status).toBe(204);
+      expect(await db.collection('queues').countDocuments({ id: queue.id })).toBe(0);
+      expect(await db.collection('scheduled_jobs').countDocuments({ queue_id: queue.id })).toBe(0);
+      expect(await db.collection('queue_slot_reservations').countDocuments({ queue_id: queue.id })).toBe(0);
+    });
+  });
+
   describe('recurring validation (Task 3.1, Review Focus 4)', () => {
     const body = (queue_id: string, over: Record<string, unknown> = {}) => ({
       queue_id,

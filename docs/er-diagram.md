@@ -46,7 +46,11 @@ erDiagram
         uuid id PK
         uuid organization_id FK
         varchar name
-        varchar api_key UK
+        varchar api_key_hash "sha256 of the project API key, null until created"
+        varchar api_key_prefix "first 12 characters, shown in the UI"
+        timestamptz api_key_created_at
+        text signing_secret "AES-256-GCM encrypted"
+        text signing_secret_prev "previous secret during the 24 h rotation overlap"
         timestamptz created_at
     }
     RETRY_POLICIES {

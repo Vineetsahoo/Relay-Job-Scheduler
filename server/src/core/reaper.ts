@@ -48,17 +48,23 @@ export async function reapExpiredLeases(db: Db, limit = 100): Promise<number> {
     .toArray();
   let applied = 0;
   for (const doc of expired) {
-    const { _id, ...rest } = doc as Record<string, any>;
-    // Look up the attempt's execution row; the job is reaped even if it is missing.
-    const exec = await db
-      .collection('job_executions')
-      .findOne({ job_id: rest.id, fence: rest.fence, status: 'running' }, { projection: { id: 1 } });
-    // reservation_id is absent: finishAttempt releases the slot by job_id.
-    const job = { ...rest, execution_id: exec?.id } as ClaimedJob;
-    // requireExpiredLease: the read above may be stale; the write re-checks expiry.
-    if ((await finishAttempt(db, job, { kind: 'lost' }, { requireExpiredLease: true })) === 'applied') {
-      applied++;
-      metrics.leasesReaped.inc();
+    // One bad row must not stop the rest from being reaped: log, count, continue.
+    try {
+      const { _id, ...rest } = doc as Record<string, any>;
+      // Look up the attempt's execution row; the job is reaped even if it is missing.
+      const exec = await db
+        .collection('job_executions')
+        .findOne({ job_id: rest.id, fence: rest.fence, status: 'running' }, { projection: { id: 1 } });
+      // reservation_id is absent: finishAttempt releases the slot by job_id.
+      const job = { ...rest, execution_id: exec?.id } as ClaimedJob;
+      // requireExpiredLease: the read above may be stale; the write re-checks expiry.
+      if ((await finishAttempt(db, job, { kind: 'lost' }, { requireExpiredLease: true })) === 'applied') {
+        applied++;
+        metrics.leasesReaped.inc();
+      }
+    } catch (err) {
+      metrics.reapErrors.inc({ step: 'lease' });
+      console.error(JSON.stringify({ level: 'error', event: 'reap_job_failed', job_id: (doc as any).id, error: (err as Error)?.message }));
     }
   }
   return applied;

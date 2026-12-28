@@ -1,7 +1,8 @@
 import { v4 as uuidv4 } from 'uuid';
 import { ApiError } from '../middleware/errors';
 import { RetrySnapshot, ScheduledJobDoc } from '../types';
-import { nextTick, validateCron } from './cron';
+import { Db } from 'mongodb';
+import { MAX_CRON_LENGTH, MAX_TIMEZONE_LENGTH, nextTick, validateCron } from './cron';
 import { preparePayload } from './jobRequest';
 
 /**
@@ -27,7 +28,20 @@ export interface ScheduleInput {
   retry?: RetrySnapshot;
 }
 
+/** Active templates one queue may hold; each costs a parse and a job insert on every due tick. */
+export const MAX_ACTIVE_TEMPLATES_PER_QUEUE = 100;
+
+/** 409 when the queue already has the maximum number of active templates. Call before activating one. */
+export async function assertTemplateCapacity(db: Db, queueId: string): Promise<void> {
+  const active = await db.collection('scheduled_jobs').countDocuments({ queue_id: queueId, is_active: true });
+  if (active >= MAX_ACTIVE_TEMPLATES_PER_QUEUE) {
+    throw new ApiError(409, `A queue can have at most ${MAX_ACTIVE_TEMPLATES_PER_QUEUE} active schedules`);
+  }
+}
+
 function assertCron(cron: string, timezone: string): void {
+  if (cron.length > MAX_CRON_LENGTH) throw new ApiError(400, `cron expression exceeds ${MAX_CRON_LENGTH} characters`);
+  if (timezone.length > MAX_TIMEZONE_LENGTH) throw new ApiError(400, `timezone exceeds ${MAX_TIMEZONE_LENGTH} characters`);
   const check = validateCron(cron, timezone);
   if (!check.ok) throw new ApiError(400, check.error);
 }

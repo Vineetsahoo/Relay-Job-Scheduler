@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { getDb } from '../../db/client';
 import { asyncHandler, ApiError } from '../../middleware/errors';
 import { retrySchema } from '../../core/jobRequest';
-import { buildScheduleDoc, buildSchedulePatch } from '../../core/schedules';
+import { assertTemplateCapacity, buildScheduleDoc, buildSchedulePatch } from '../../core/schedules';
 import { toPublicScheduledJob } from '../../security/publicShapes';
 import { findProjectQueue, findProjectSchedule } from './scope';
 
@@ -25,8 +25,8 @@ const BODY_LIMIT = '300kb';
 const createSchema = z.object({
   queue: z.string().min(1),
   name: z.string().min(1).max(255),
-  cron: z.string().min(1),
-  timezone: z.string().min(1).default('UTC'),
+  cron: z.string().min(1).max(128),
+  timezone: z.string().min(1).max(64).default('UTC'),
   type: z.string().min(1).max(100),
   payload: z.record(z.any()).default({}),
   priority: z.number().int().optional(),
@@ -38,8 +38,8 @@ const createSchema = z.object({
 const patchSchema = z
   .object({
     name: z.string().min(1).max(255),
-    cron: z.string().min(1),
-    timezone: z.string().min(1),
+    cron: z.string().min(1).max(128),
+    timezone: z.string().min(1).max(64),
     type: z.string().min(1).max(100),
     payload: z.record(z.any()),
     priority: z.number().int(),
@@ -72,7 +72,7 @@ function view(t: Record<string, any>, queueName: string) {
 
 export function createSchedulesRouter(): Router {
   const router = Router();
-  const json = express.json({ limit: BODY_LIMIT });
+  const json = express.json({ limit: BODY_LIMIT, inflate: false });
 
   router.post(
     '/',
@@ -81,6 +81,7 @@ export function createSchedulesRouter(): Router {
       const db = getDb();
       const body = createSchema.parse(req.body);
       const queue = await findProjectQueue(db, req.project!.id, body.queue);
+      await assertTemplateCapacity(db, queue.id);
       const doc = buildScheduleDoc({
         queueId: queue.id,
         name: body.name,
@@ -119,6 +120,7 @@ export function createSchedulesRouter(): Router {
       const db = getDb();
       const patch = patchSchema.parse(req.body);
       const { schedule, queue } = await findProjectSchedule(db, req.project!.id, req.params.id);
+      if (patch.is_active && !schedule.is_active) await assertTemplateCapacity(db, schedule.queue_id as string);
       const set = buildSchedulePatch(schedule, patch);
       if (Object.keys(set).length === 0) throw new ApiError(400, 'No fields to update');
       const updated = await db

@@ -1,9 +1,23 @@
-import { Router } from 'express';
+import { Request, Router } from 'express';
 import { getDb } from '../db/client';
 import { asyncHandler, ApiError } from '../middleware/errors';
 import { assertQueueAccess } from './queues';
 import { toPublicDeadLetterEntry } from '../security/publicShapes';
 import { requiredQueryString } from '../utils/query';
+
+export const DEAD_LETTER_DEFAULT_LIMIT = 50;
+export const DEAD_LETTER_MAX_LIMIT = 200;
+
+/** ?page= (default 1) and ?limit= (default 50, max 200). */
+export function deadLetterPage(req: Request): { page: number; limit: number; offset: number } {
+  const int = (raw: unknown, def: number, min: number, max: number) => {
+    const n = parseInt(String(raw ?? def), 10);
+    return Math.min(max, Math.max(min, Number.isNaN(n) ? def : n));
+  };
+  const page = int(req.query.page, 1, 1, Number.MAX_SAFE_INTEGER);
+  const limit = int(req.query.limit, DEAD_LETTER_DEFAULT_LIMIT, 1, DEAD_LETTER_MAX_LIMIT);
+  return { page, limit, offset: (page - 1) * limit };
+}
 
 const router = Router();
 
@@ -15,24 +29,27 @@ router.get(
     await assertQueueAccess(req.user!.id, queueId);
 
     const db = getDb();
-    const entries = await db
-      .collection('dead_letter_entries')
-      .find({ queue_id: queueId })
-      .sort({ moved_at: -1 })
-      .toArray();
+    const { page, limit, offset } = deadLetterPage(req);
+    const [entries, total] = await Promise.all([
+      db.collection('dead_letter_entries').find({ queue_id: queueId }).sort({ moved_at: -1 }).skip(offset).limit(limit).toArray(),
+      db.collection('dead_letter_entries').countDocuments({ queue_id: queueId }),
+    ]);
 
-    // Attach the current status of the original job so the UI knows if it was
-    // already retried (status will be 'queued'/'running'/'completed' etc.)
-    const enriched = await Promise.all(
-      entries.map(async (entry) => {
-        const job = await db
+    // Attach the current status of the original job so the UI knows if it was already retried
+    // (status will be 'queued'/'running'/'completed' etc.). One batched lookup for the page.
+    const jobs = entries.length
+      ? await db
           .collection('jobs')
-          .findOne({ id: entry.original_job_id }, { projection: { status: 1 } });
-        return { ...toPublicDeadLetterEntry(entry), current_job_status: job?.status ?? 'unknown' };
-      })
-    );
+          .find({ id: { $in: entries.map((e) => e.original_job_id) } }, { projection: { id: 1, status: 1 } })
+          .toArray()
+      : [];
+    const statusById = new Map(jobs.map((j) => [j.id as string, j.status as string]));
+    const enriched = entries.map((entry) => ({
+      ...toPublicDeadLetterEntry(entry),
+      current_job_status: statusById.get(entry.original_job_id as string) ?? 'unknown',
+    }));
 
-    res.json({ data: enriched });
+    res.json({ data: enriched, pagination: { page, limit, total, total_pages: Math.ceil(total / limit) } });
   })
 );
 

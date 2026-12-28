@@ -16,7 +16,17 @@ const STRING_KEY = (field: string): Document => ({ [field]: { $type: 'string' } 
 // those is a collection scan. These are deliberately NOT unique: ids are app-generated uuid v4s,
 // but v1 never enforced it, and a unique build over imported or hand-edited legacy data would fail
 // and abort the migration half way. A plain index gives the same lookup speed.
-const ID_INDEXED = ['jobs', 'queues', 'projects', 'organizations', 'scheduled_jobs'];
+const ID_INDEXED = [
+  'jobs',
+  'queues',
+  'projects',
+  'organizations',
+  'scheduled_jobs',
+  'job_executions',
+  'workers',
+  'dead_letter_entries',
+  'retry_policies',
+];
 
 export const INDEX_SPECS: IndexSpec[] = [
   ...ID_INDEXED.map((collection): IndexSpec => ({ collection, key: { id: 1 } })),
@@ -58,6 +68,9 @@ export const INDEX_SPECS: IndexSpec[] = [
   { collection: 'jobs', key: { status: 1 } },
   // Scrape-time gauges (relay_jobs, relay_slot_drift) group by queue and status from this index alone.
   { collection: 'jobs', key: { queue_id: 1, status: 1 } },
+  // The dashboard job list: newest first within a queue, optionally within a status.
+  { collection: 'jobs', key: { queue_id: 1, created_at: -1 } },
+  { collection: 'jobs', key: { queue_id: 1, status: 1, created_at: -1 } },
   { collection: 'jobs', key: { batch_id: 1 }, options: { partialFilterExpression: STRING_KEY('batch_id') } },
   {
     collection: 'jobs',
@@ -80,6 +93,8 @@ export const INDEX_SPECS: IndexSpec[] = [
   { collection: 'queue_slot_reservations', key: { worker_id: 1, reserved_at: 1 } },
   // Per-queue reservation counts (slot reconcile, repairs). Non-unique.
   { collection: 'queue_slot_reservations', key: { queue_id: 1 } },
+  // Reservation ids are minted only by reserveSlot (one upsert each), so uniqueness is safe here.
+  { collection: 'queue_slot_reservations', key: { id: 1 }, options: { unique: true } },
 
   { collection: 'rate_windows', key: { expires_at: 1 }, options: { expireAfterSeconds: 0 } },
   // One counter per API key per second; uniqueness makes concurrent upserts converge on one document.

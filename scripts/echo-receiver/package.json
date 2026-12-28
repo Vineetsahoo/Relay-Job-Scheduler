@@ -2,6 +2,14 @@
   "name": "relay-echo-receiver",
   "version": "1.0.0",
   "private": true,
-  "scripts": { "build": "tsc" },
-  "devDependencies": { "@types/node": "^20.12.12", "typescript": "^5.4.5" }
+  "scripts": {
+    "build": "tsc"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^5.4.5"
+  },
+  "engines": {
+    "node": ">=22"
+  }
 }

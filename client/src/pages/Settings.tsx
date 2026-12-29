@@ -1,188 +1,97 @@
+import { FormEvent, useId, useState } from 'react';
+import { api, ApiRequestError } from '../api/client';
+import { usePoll } from '../app/base';
+import { PageHead } from '../app/Layout';
 import { useAuth } from '../AuthContext';
-import { useProjects } from '../ProjectContext';
 import { DeveloperAccess } from '../components/DeveloperAccess';
+import { relativeTime } from '../components/StatusUI';
+import { useProjects } from '../ProjectContext';
 
 export function SettingsPage() {
-  const { user, logout } = useAuth();
-  const { activeProject, projects, organizations, patchProject } = useProjects();
+  const { user, logout, sample } = useAuth();
+  const { activeProject, organizations, patchProject } = useProjects();
   const activeRole = organizations.find((o) => o.id === activeProject?.organization_id)?.role;
 
   return (
-    <div className="fade-in">
-      {/* ── Header ── */}
-      <div style={{ marginBottom: 28 }}>
-        <div className="page-greeting">Manage your account and project configuration</div>
-        <h1 className="page-title">Settings</h1>
-      </div>
-
+    <>
+      <PageHead title="Settings" sub={activeProject ? `Developer access for ${activeProject.name}, and your account` : 'Your account'} />
       <div className="settings-grid">
-
-        {/* ── Profile card ── */}
-        <div className="panel fade-in">
-          <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--text-primary)', marginBottom: 4 }}>
-            Account
-          </div>
-          <div className="panel-underline" style={{ marginBottom: 20 }} />
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 22 }}>
-            <div className="avatar" style={{ width: 52, height: 52, fontSize: 20, flexShrink: 0 }}>
-              {user?.name?.charAt(0)?.toUpperCase() ?? 'U'}
-            </div>
-            <div>
-              <div style={{ fontWeight: 700, fontSize: 15, color: 'var(--text-primary)' }}>{user?.name}</div>
-              <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 2 }}>{user?.email}</div>
-            </div>
-          </div>
-
-          <div className="field">
-            <label>Display name</label>
-            <input defaultValue={user?.name ?? ''} placeholder="Your name" readOnly style={{ opacity: 0.7 }} />
-          </div>
-          <div className="field">
-            <label>Email address</label>
-            <input defaultValue={user?.email ?? ''} type="email" placeholder="you@example.com" readOnly style={{ opacity: 0.7 }} />
-          </div>
-
-          <button
-            className="btn btn-danger btn-sm"
-            onClick={logout}
-            style={{ marginTop: 8, gap: 6 }}
-          >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
-              <polyline points="16 17 21 12 16 7"/>
-              <line x1="21" y1="12" x2="9" y2="12"/>
-            </svg>
-            Sign out
-          </button>
-        </div>
-
-        {/* ── Active project card ── */}
-        <div className="panel fade-in-1">
-          <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--text-primary)', marginBottom: 4 }}>
-            Active Project
-          </div>
-          <div className="panel-underline" style={{ marginBottom: 20 }} />
-
-          {activeProject ? (
-            <>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 20 }}>
-                <div style={{
-                  width: 38, height: 38, borderRadius: 10, flexShrink: 0,
-                  background: 'var(--grad-brand)',
-                  display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  fontSize: 14, fontWeight: 800, color: 'white',
-                }}>
-                  {activeProject.name.charAt(0).toUpperCase()}
-                </div>
-                <div>
-                  <div style={{ fontWeight: 700, fontSize: 14, color: 'var(--text-primary)' }}>{activeProject.name}</div>
-                  <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 1 }}>
-                    ID: <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>{activeProject.id.slice(0, 16)}…</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="field">
-                <label>Created</label>
-                <input
-                  readOnly
-                  value={new Date(activeProject.created_at).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' })}
-                  style={{ opacity: 0.7 }}
-                />
-              </div>
-            </>
-          ) : (
-            <div className="empty-state" style={{ padding: '32px 0' }}>
-              No project selected
-            </div>
-          )}
-        </div>
-
-        {/* ── Developer access ── */}
-        {activeProject && (
-          <DeveloperAccess
-            project={activeProject}
-            role={activeRole}
-            onProjectChange={(patch) => patchProject(activeProject.id, patch)}
-          />
-        )}
-
-        {/* ── Organizations card ── */}
-        <div className="panel fade-in-2">
-          <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--text-primary)', marginBottom: 4 }}>
-            Organizations
-          </div>
-          <div className="panel-underline" style={{ marginBottom: 16 }} />
-          {organizations.length === 0 ? (
-            <div style={{ color: 'var(--text-faint)', fontSize: 13 }}>No organizations found.</div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {organizations.map(org => (
-                <div key={org.id} style={{
-                  display: 'flex', alignItems: 'center', gap: 12,
-                  padding: '10px 14px', borderRadius: 'var(--r)',
-                  background: 'rgba(255,255,255,0.03)',
-                  border: '1px solid var(--border)',
-                }}>
-                  <div style={{
-                    width: 32, height: 32, borderRadius: 8, flexShrink: 0,
-                    background: 'var(--grad-brand)',
-                    display: 'flex', alignItems: 'center', justifyContent: 'center',
-                    fontSize: 12, fontWeight: 800, color: 'white',
-                  }}>
-                    {org.name.charAt(0).toUpperCase()}
-                  </div>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--text-primary)' }}>{org.name}</div>
-                    <div style={{ fontSize: 11, color: 'var(--text-faint)', marginTop: 1 }}>Role: {org.role}</div>
-                  </div>
-                  <span className="tag tag-purple" style={{ fontSize: 10.5, flexShrink: 0 }}>{org.role}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* ── All projects card ── */}
-        <div className="panel fade-in-3">
-          <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--text-primary)', marginBottom: 4 }}>
-            All Projects
-          </div>
-          <div className="panel-underline" style={{ marginBottom: 16 }} />
-          {projects.length === 0 ? (
-            <div style={{ color: 'var(--text-faint)', fontSize: 13 }}>No projects found.</div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {projects.map(p => (
-                <div key={p.id} style={{
-                  display: 'flex', alignItems: 'center', gap: 12,
-                  padding: '10px 14px', borderRadius: 'var(--r)',
-                  background: p.id === activeProject?.id ? 'rgba(155,89,245,0.08)' : 'rgba(255,255,255,0.02)',
-                  border: `1px solid ${p.id === activeProject?.id ? 'rgba(155,89,245,0.25)' : 'var(--border)'}`,
-                  transition: 'all 0.15s',
-                }}>
-                  <div style={{
-                    width: 8, height: 8, borderRadius: '50%', flexShrink: 0,
-                    background: p.id === activeProject?.id ? '#c471f5' : 'var(--text-faint)',
-                    boxShadow: p.id === activeProject?.id ? '0 0 8px rgba(196,113,245,0.6)' : 'none',
-                  }} />
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--text-primary)' }}>{p.name}</div>
-                    <div style={{ fontSize: 11, color: 'var(--text-faint)', fontFamily: 'var(--font-mono)', marginTop: 1 }}>
-                      {p.id.slice(0, 20)}…
-                    </div>
-                  </div>
-                  {p.id === activeProject?.id && (
-                    <span className="tag tag-purple" style={{ fontSize: 10, flexShrink: 0 }}>active</span>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
+        {activeProject && <DeveloperAccess project={activeProject} role={activeRole} onProjectChange={(patch) => patchProject(activeProject.id, patch)} />}
+        <section className="card is-ink account">
+          <h2>Account</h2>
+          <p className="account-name">{user?.name}</p>
+          <p>{user?.email}</p>
+          <ul>{organizations.map((o) => <li key={o.id}>{o.name}, {o.role}</li>)}</ul>
+          <button className="pill pill-lime" onClick={logout}>{sample ? 'Leave the sample' : 'Sign out'}</button>
+        </section>
+        {sample
+          ? <section className="card"><h2>Password and devices</h2><p className="text-secondary">In a real install, this is where you change your password and sign out of other devices. The sample has no account.</p></section>
+          : <><Password /><Sessions /></>}
       </div>
-    </div>
+    </>
+  );
+}
+
+function Password() {
+  const uid = useId();
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    if (next.length < 8) return setNote({ ok: false, text: 'Use at least 8 characters for the new password.' });
+    setSaving(true);
+    setNote(null);
+    try {
+      const { ended } = await api.post('/api/auth/password', { current_password: current, new_password: next });
+      setCurrent('');
+      setNext('');
+      setNote({ ok: true, text: ended ? `Password changed. ${ended} other ${ended === 1 ? 'device was' : 'devices were'} signed out.` : 'Password changed.' });
+    } catch (err) {
+      setNote({ ok: false, text: err instanceof ApiRequestError && err.details[0] ? err.details[0].message : err instanceof Error ? err.message : 'Could not change the password.' });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section className="card">
+      <h2>Password</h2>
+      <form onSubmit={save}>
+        <input type="text" name="username" autoComplete="username" hidden readOnly value="" />
+        <div className="field"><label htmlFor={`${uid}c`}>Current password</label><input id={`${uid}c`} type="password" autoComplete="current-password" required value={current} onChange={(e) => setCurrent(e.target.value)} /></div>
+        <div className="field"><label htmlFor={`${uid}n`}>New password</label><input id={`${uid}n`} type="password" autoComplete="new-password" required value={next} onChange={(e) => setNext(e.target.value)} /></div>
+        <p role="status" className={note?.ok ? 'ok-text' : 'error-text'}>{note?.text}</p>
+        <button className="btn btn-primary" disabled={saving}>{saving ? 'Changing…' : 'Change password'}</button>
+      </form>
+    </section>
+  );
+}
+
+interface Session { id: string; user_agent: string; created_at: string; current: boolean }
+
+function device(ua: string): string {
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : ua.split(/[ /]/)[0] || 'Unknown client';
+  const os = /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /Windows/.test(ua) ? 'Windows' : /Mac OS/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : '';
+  return os ? `${browser} on ${os}` : browser;
+}
+
+function Sessions() {
+  const { data, error, reload } = usePoll<{ data: Session[] }>(() => api.get('/api/auth/sessions'), 60_000, []);
+  const [failed, setFailed] = useState<string | null>(null);
+  const others = data?.data.filter((s) => !s.current).length ?? 0;
+  return (
+    <section className="card">
+      <h2>Where you are signed in</h2>
+      <ul className="sessions">
+        {data?.data.map((s) => <li key={s.id}><strong>{device(s.user_agent)}</strong><span>{s.current ? 'This device' : `Signed in ${relativeTime(s.created_at)}`}</span></li>)}
+      </ul>
+      {(failed ?? error) && <p className="error-text" role="alert">{failed ?? error}</p>}
+      <button className="btn" disabled={!others} onClick={() => api.post('/api/auth/logout-others').then(reload).catch((e: Error) => setFailed(e.message))}>
+        {others ? `Sign out ${others} other ${others === 1 ? 'device' : 'devices'}` : 'No other devices'}
+      </button>
+    </section>
   );
 }

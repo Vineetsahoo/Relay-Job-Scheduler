@@ -31,7 +31,7 @@ What the migration does (it is safe to run again):
 - Moves jobs in `claimed` back to `queued`. Jobs in `running` get an expired lease, so the reaper retries them within seconds.
 - Generates an encrypted signing secret for each project that has none. This needs `RELAY_ENCRYPTION_KEY`; without it the migration skips this step and logs a warning, and `http` jobs for those projects would be dead-lettered as `no_signing_secret`. Run it again with the key set. The secret itself is not shown anywhere after the migration. Open Settings and use **Rotate** to get one you can put in your receiver.
 - Discards v1 API keys. v1 keys were stored as plain text and never used for authentication. After the migration every project has no key, and you have to create a new one in Settings (shown once).
-- Writes the current schema version (4).
+- Writes the current schema version (5).
 
 After the upgrade:
 
@@ -41,7 +41,7 @@ After the upgrade:
 
 ### After any later upgrade
 
-Run the migration again. Compose does it for you on `up`. From source, run `npm run migrate` after pulling. A new version can add indexes, and the API and workers refuse to start until they exist. For example, schema v3 added the unique `{key_hash, window}` index the `/v1` rate limiter depends on, and a later build added `{queue_id, status}` on jobs (used by the metrics gauges) and a `queue_id` index on slot reservations. Schema v4 added `id` indexes (unique on slot reservations) and the job-list indexes `{queue_id, created_at}` and `{queue_id, status, created_at}`. Building an index on a large `jobs` collection takes time; do it in a quiet period.
+Run the migration again. Compose does it for you on `up`. From source, run `npm run migrate` after pulling. A new version can add indexes, and the API and workers refuse to start until they exist. For example, schema v3 added the unique `{key_hash, window}` index the `/v1` rate limiter depends on, and a later build added `{queue_id, status}` on jobs (used by the metrics gauges) and a `queue_id` index on slot reservations. Schema v5 added the `sessions` indexes; everyone signs in again once after that upgrade. Schema v4 added `id` indexes (unique on slot reservations) and the job-list indexes `{queue_id, created_at}` and `{queue_id, status, created_at}`. Building an index on a large `jobs` collection takes time; do it in a quiet period.
 
 ## Known limits
 
@@ -111,9 +111,19 @@ Settings, **Rotate key** (or `POST /api/projects/:id/api-key`). The old key stop
 
 Settings, **Rotate** (or `POST /api/projects/:id/signing-secret/rotate`). The response shows the new secret once. For 24 hours Relay signs every delivery with both the new and the previous secret (two `v1=` entries in `Relay-Signature`). Put the new secret in your receiver within that day and a receiver that accepts any entry sees no failures. Only one previous secret is kept: rotating twice inside 24 hours drops the first old secret, so rotate once and wait.
 
+### A forgotten password
+
+Relay sends no email. On the server, run:
+
+```bash
+docker compose run --rm api dist/resetPassword.js you@example.com
+```
+
+From source it is `npm run reset-password -- you@example.com` in `server/`. It prints a new password once and ends every session of that account.
+
 ### JWT_SECRET
 
-Change it in `.env` and restart the API (`docker compose up -d`). Every dashboard session becomes invalid and users sign in again. Nothing is lost: it is used only to sign session tokens, and tokens have no server-side revocation, so this is also how you force everyone out. The new value must be at least 32 bytes.
+Change it in `.env` and restart the API (`docker compose up -d`). Every dashboard session becomes invalid and users sign in again. Nothing is lost: it is used only to sign session tokens. It is also the quickest way to sign everyone out at once. The new value must be at least 32 bytes.
 
 ### RELAY_ENCRYPTION_KEY
 

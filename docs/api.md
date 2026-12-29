@@ -2,7 +2,7 @@
 
 Relay has two HTTP APIs on the same server:
 
-- `/api/*` is the dashboard API. It uses a JWT from `/api/auth/login` and is meant for the dashboard and for people. [Jump to `/v1`](#v1-api) for the one meant for your own services.
+- `/api/*` is the dashboard API. It uses the session that `/api/auth/login` starts and is meant for the dashboard and for people. [Jump to `/v1`](#v1-api) for the one meant for your own services.
 - `/v1/*` is the public API. It uses a project API key and is meant for servers.
 
 Base URL: `http://localhost:4000` when running from source. With Docker Compose both APIs are served on the dashboard's port, `http://localhost:5173`, because nginx proxies `/api`, `/v1` and `/health` to the API container.
@@ -40,11 +40,28 @@ Creates a user **and** their first organization in one call. Whether it is allow
 { "user": {...}, "organization": {...}, "token": "eyJ..." }
 ```
 
+The email is stored in lower case. A password is 8 characters to 72 bytes long and may not be the email.
+
 ### `POST /api/auth/login`
 ```json
 { "email": "ada@example.com", "password": "hunter2222" }
 // -> { "user": {...}, "token": "eyJ..." }
 ```
+
+### Sessions
+
+Register and login both start a 7-day session. A browser gets it as the `relay_session` cookie (`HttpOnly`, `SameSite=Lax`), and should ignore `token`. A script can send `token` as `Authorization: Bearer <token>` instead. Both name the same record on the server, so ending the session ends both.
+
+A request that changes something and uses the cookie must send an `X-Relay-Client` header with any value. Without it the answer is `403`. Bearer requests do not need it.
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/auth/config` | No sign-in needed. `{ "registration": "open" }` or `"closed"` |
+| GET | `/api/auth/me` | `{ "user": {...} }`, or `401` when the session is over |
+| POST | `/api/auth/logout` | Ends this session. `204` |
+| GET | `/api/auth/sessions` | Where the account is signed in: `id`, `user_agent`, `created_at`, `expires_at`, `current` |
+| POST | `/api/auth/logout-others` | Ends every other session. `{ "ended": 2 }` |
+| POST | `/api/auth/password` | Body `{ current_password, new_password }`. Ends every other session. A wrong current password is `403`. Limited to 10 a minute |
 
 ---
 
@@ -209,6 +226,7 @@ To retry one, call `POST /api/jobs/:original_job_id/retry` — the dashboard's
 |---|---|---|
 | GET | `/api/dashboard/summary?project_id=` | Job counts by status, queue count, active worker count |
 | GET | `/api/dashboard/throughput?project_id=&hours=24` | Completed/failed counts bucketed by hour |
+| GET | `/api/dashboard/recent?project_id=` | The 8 newest jobs across the project's queues, with `queue_name` and without payloads |
 
 ---
 

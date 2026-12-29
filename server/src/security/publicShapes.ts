@@ -201,3 +201,15 @@ export function toPublicScheduledJob(t: Doc) {
     created_at: t.created_at,
   };
 }
+
+export interface PublicSession {
+  id: string;
+  user_agent: string;
+  created_at: Date;
+  expires_at: Date;
+  current: boolean;
+}
+
+export function toPublicSession(s: Doc, currentId: string | undefined): PublicSession {
+  return { id: s.id, user_agent: s.user_agent ?? '', created_at: s.created_at, expires_at: s.expires_at, current: s.id === currentId };
+}

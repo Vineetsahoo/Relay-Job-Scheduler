@@ -31,6 +31,11 @@ const ID_INDEXED = [
 export const INDEX_SPECS: IndexSpec[] = [
   ...ID_INDEXED.map((collection): IndexSpec => ({ collection, key: { id: 1 } })),
   { collection: 'users', key: { email: 1 }, options: { unique: true } },
+  // Dashboard sessions: looked up by id on every request, by user on "sign out other devices",
+  // and removed by the TTL monitor once expired.
+  { collection: 'sessions', key: { id: 1 }, options: { unique: true } },
+  { collection: 'sessions', key: { user_id: 1, created_at: -1 } },
+  { collection: 'sessions', key: { expires_at: 1 }, options: { expireAfterSeconds: 0 } },
   { collection: 'organizations', key: { created_by: 1 } },
   { collection: 'organization_members', key: { organization_id: 1, user_id: 1 }, options: { unique: true } },
   { collection: 'organization_members', key: { user_id: 1 } },

@@ -8,8 +8,14 @@ interface ProjectContextValue {
   projects: Project[];
   activeProject: Project | null;
   setActiveProjectId: (id: string) => void;
-  /** Resolves with the signing secret, which the API returns only in this response. */
-  createProject: (name: string, organizationId: string) => Promise<string>;
+  createProject: (name: string, organizationId: string) => Promise<void>;
+  /**
+   * The signing secret of a project created just now. The API returns it only once, so it is kept
+   * here rather than in the dialog that asked for it: that dialog can leave the page when the first
+   * project appears.
+   */
+  newSecret: { name: string; secret: string } | null;
+  dismissNewSecret: () => void;
   /** Merges fields into one project already in state (e.g. after a key is created). */
   patchProject: (id: string, patch: Partial<Project>) => void;
   refresh: () => Promise<void>;
@@ -19,16 +25,18 @@ interface ProjectContextValue {
 const ProjectContext = createContext<ProjectContextValue | null>(null);
 
 export function ProjectProvider({ children }: { children: ReactNode }) {
-  const { user } = useAuth();
+  const { user, sample } = useAuth();
+  const storageKey = sample ? 'sampleProjectId' : 'activeProjectId';
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectIdState] = useState<string | null>(
-    localStorage.getItem('activeProjectId')
+    localStorage.getItem(storageKey)
   );
   const [loading, setLoading] = useState(true);
+  const [newSecret, setNewSecret] = useState<ProjectContextValue['newSecret']>(null);
 
   function setActiveProjectId(id: string) {
-    localStorage.setItem('activeProjectId', id);
+    localStorage.setItem(storageKey, id);
     setActiveProjectIdState(id);
   }
 
@@ -59,7 +67,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
     const { signing_secret, ...project }: CreatedProject = await api.post('/api/projects', { name, organization_id: organizationId });
     setProjects((prev) => [project, ...prev]);
     setActiveProjectId(project.id);
-    return signing_secret;
+    setNewSecret({ name: project.name, secret: signing_secret });
   }
 
   function patchProject(id: string, patch: Partial<Project>) {
@@ -75,7 +83,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
 
   return (
     <ProjectContext.Provider
-      value={{ organizations, projects, activeProject, setActiveProjectId, createProject, patchProject, refresh, loading }}
+      value={{ organizations, projects, activeProject, setActiveProjectId, createProject, newSecret, dismissNewSecret: () => setNewSecret(null), patchProject, refresh, loading }}
     >
       {children}
     </ProjectContext.Provider>

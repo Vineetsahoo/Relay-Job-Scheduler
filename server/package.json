@@ -1,6 +1,6 @@
 {
   "name": "job-scheduler-server",
-  "version": "1.0.0",
+  "version": "2.1.0",
   "private": true,
   "scripts": {
     "dev": "ts-node-dev --respawn --transpile-only src/index.ts",
@@ -10,6 +10,7 @@
     "start:worker": "node dist/worker.js",
     "test": "npm run test:unit && npm run test:integration",
     "migrate": "ts-node src/migrate.ts",
+    "reset-password": "ts-node src/resetPassword.ts",
     "seed": "ts-node src/seed.ts",
     "seed:force": "ts-node src/seed.ts --force",
     "test:unit": "jest --selectProjects unit",

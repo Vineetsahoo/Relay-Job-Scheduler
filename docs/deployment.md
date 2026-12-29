@@ -83,9 +83,11 @@ If you skip this, nginx ignores Caddy's header and every visitor looks like the 
 
 ### Cookies, CORS and tokens
 
-Relay sets no cookies. The dashboard keeps its session token (a JWT valid for 7 days) in the browser's `localStorage` and sends it as a bearer header. In this setup the browser, the dashboard and the API share one origin, so CORS never comes into play. nginx sends a Content Security Policy and the usual hardening headers for the dashboard; helmet does the same for API responses. `/v1` has no CORS at all, on purpose: it is for servers.
+The dashboard session is a cookie, `relay_session`: `HttpOnly`, `SameSite=Lax`, limited to `/api`, and valid for 7 days. It is marked `Secure` when the visitor used HTTPS. The API learns that from `X-Forwarded-Proto`, which Caddy sets and nginx passes on. After signing in over HTTPS, check in the browser's developer tools that the cookie says `Secure`.
 
-Because the token lives in `localStorage`, do not host other untrusted pages on the same origin.
+A session also has a record in MongoDB, so signing out, changing the password or using **Sign out other devices** ends it on the server. Writes that use the cookie need an `X-Relay-Client` header, which protects against cross-site requests.
+
+In this setup the browser, the dashboard and the API share one origin, so CORS never comes into play. nginx sends a Content Security Policy and the usual hardening headers for the dashboard; helmet does the same for API responses. `/v1` has no CORS at all, on purpose: it is for servers.
 
 ### First user, then close registration
 

@@ -1,5 +1,8 @@
-import { useEffect, useState } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useEffect, useRef, useState } from 'react';
+import { Link, useParams, useNavigate } from 'react-router-dom';
+import { useBase } from '../app/base';
+import { Empty, PageHead, Waiting } from '../app/Layout';
+import { Icon } from '../ui/icons';
 import { api, ApiRequestError, FieldIssue } from '../api/client';
 import { Job, Queue, ScheduledJob, JobStatus } from '../api/types';
 import { JobStatusBadge, relativeTime } from '../components/StatusUI';
@@ -14,6 +17,8 @@ const STATUS_FILTERS: (JobStatus | 'all')[] = [
 export function QueueDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const base = useBase();
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [queue, setQueue] = useState<Queue | null>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [pagination, setPagination] = useState({ page: 1, total_pages: 1, total: 0 });
@@ -24,24 +29,34 @@ export function QueueDetailPage() {
   const [showSettings, setShowSettings] = useState(false);
   const [tab, setTab] = useState<'jobs' | 'recurring'>('jobs');
 
+  const request = useRef(0);
+  const pageRef = useRef(1); // the polling timer must see the page that is on screen now
+
   async function loadQueue() {
     if (!id) return;
-    const res = await api.get(`/api/queues/${id}`);
-    setQueue(res);
+    try {
+      setQueue(await api.get(`/api/queues/${id}`));
+      setLoadError(null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Could not load the queue.');
+    }
   }
 
   async function loadJobs(page = 1) {
     if (!id) return;
     const statusQuery = statusFilter !== 'all' ? `&status=${statusFilter}` : '';
-    const res = await api.get(`/api/jobs?queue_id=${id}&page=${page}&limit=20${statusQuery}`);
+    const mine = ++request.current;
+    const res = await api.get(`/api/jobs?queue_id=${id}&page=${page}&limit=20${statusQuery}`).catch(() => null);
+    if (!res || mine !== request.current) return; // a newer page or filter was asked for meanwhile
+    pageRef.current = res.pagination.page;
     setJobs(res.data);
     setPagination(res.pagination);
   }
 
   async function loadRecurring() {
     if (!id) return;
-    const res = await api.get(`/api/jobs/recurring?queue_id=${id}`);
-    setScheduledJobs(res.data);
+    const res = await api.get(`/api/jobs/recurring?queue_id=${id}`).catch(() => null);
+    if (res) setScheduledJobs(res.data);
   }
 
   useEffect(() => {
@@ -50,7 +65,7 @@ export function QueueDetailPage() {
     loadRecurring();
     const interval = setInterval(() => {
       loadQueue();
-      loadJobs(pagination.page);
+      loadJobs(pageRef.current);
     }, 4000);
     return () => clearInterval(interval);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -61,52 +76,46 @@ export function QueueDetailPage() {
     loadJobs(pagination.page);
   }
 
-  if (!queue) return <div className="empty-state">Loading…</div>;
+  if (!queue) return <Waiting error={loadError} retry={loadQueue} />;
 
   return (
-    <div className="fade-in">
-      <div className="topbar">
-        <div>
-          <h1 className="page-title">{queue.name}</h1>
-          <div className="page-subtitle">
-            priority {queue.priority} · <span title="Jobs running now / concurrency limit">{queue.running_count ?? 0} / {queue.concurrency_limit} running</span>
-            {' '}· {queue.rate_limit ? `${queue.rate_limit.max} per ${queue.rate_limit.per_seconds}s` : 'no rate limit'}
-            {' '}· {queue.default_timeout_seconds ?? 300}s timeout · {queue.strategy ?? 'fixed'} retries
-            {queue.is_paused && <span style={{ color: 'var(--warning)', marginLeft: 6 }}>· paused</span>}
-          </div>
-        </div>
-        <div className="row" style={{ flex: 'none', gap: 8 }}>
-          <button className="btn" onClick={() => setShowSettings(true)}>Queue settings</button>
-          <button className="btn" onClick={() => setShowRecurring(true)}>+ Recurring job</button>
-          <button className="btn btn-primary" onClick={() => setShowCreateJob(true)}>+ New job</button>
-        </div>
+    <>
+      <PageHead title={queue.name} sub={<><Link className="link" to={`${base}/queues`}>Queues</Link> / priority {queue.priority}, {queue.strategy ?? 'fixed'} retries{queue.is_paused && ', paused'}</>}>
+        <button className="btn" onClick={() => setShowSettings(true)}>Queue settings</button>
+        <button className="btn" onClick={() => setShowRecurring(true)}>New schedule</button>
+        <button className="btn btn-primary" onClick={() => setShowCreateJob(true)}><Icon name="plus" size={18} />New job</button>
+      </PageHead>
+
+      <div className="tiles is-three">
+        <div className="tile is-lime"><span>Slots in use</span><b>{queue.running_count ?? 0}/{queue.concurrency_limit}</b></div>
+        <div className="tile is-ink"><span>Rate limit</span><b>{queue.rate_limit ? `${queue.rate_limit.max} per ${queue.rate_limit.per_seconds} s` : 'None'}</b></div>
+        <div className="tile is-violet"><span>Attempt timeout</span><b>{queue.default_timeout_seconds ?? 300} s</b></div>
       </div>
 
-      <div className="pill-toggle" style={{ marginBottom: 18 }}>
-        <button className={tab === 'jobs' ? 'active' : ''} onClick={() => setTab('jobs')}>Job explorer</button>
-        <button className={tab === 'recurring' ? 'active' : ''} onClick={() => setTab('recurring')}>
-          Recurring ({scheduledJobs.length})
-        </button>
+      <div className="pill-toggle" role="group" aria-label="View">
+        <button className={tab === 'jobs' ? 'active' : ''} aria-pressed={tab === 'jobs'} onClick={() => setTab('jobs')}>Jobs</button>
+        <button className={tab === 'recurring' ? 'active' : ''} aria-pressed={tab === 'recurring'} onClick={() => setTab('recurring')}>Schedules ({scheduledJobs.length})</button>
       </div>
 
       {tab === 'jobs' ? (
         <>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 18 }}>
+          <div className="chips" role="group" aria-label="Filter by status">
             {STATUS_FILTERS.map((s) => (
               <button
                 key={s}
                 className={`filter-chip${statusFilter === s ? ' active' : ''}`}
+                aria-pressed={statusFilter === s}
                 onClick={() => setStatusFilter(s)}
               >
-                {s}
+                {s.replace('_', ' ')}
               </button>
             ))}
           </div>
 
           {jobs.length === 0 ? (
-            <div className="empty-state">No jobs match this filter.</div>
+            <Empty title={statusFilter === 'all' ? 'No jobs yet' : `No ${statusFilter.replace('_', ' ')} jobs`} text={statusFilter === 'all' ? 'Send one from here or through the /v1 API.' : 'Pick another status to see the rest.'} />
           ) : (
-            <div className="panel" style={{ padding: 0, overflow: 'hidden' }}>
+            <div className="card table-wrap">
               <table>
                 <thead>
                   <tr>
@@ -115,15 +124,15 @@ export function QueueDetailPage() {
                     <th>Attempts</th>
                     <th>Run at</th>
                     <th>Updated</th>
-                    <th></th>
+                    <th><span className="sr-only">Actions</span></th>
                   </tr>
                 </thead>
                 <tbody>
                   {jobs.map((job) => (
-                    <tr key={job.id} className="clickable" onClick={() => navigate(`/jobs/${job.id}`)}>
-                      <td className="mono">{job.type}</td>
+                    <tr key={job.id} className="clickable" onClick={() => navigate(`${base}/jobs/${job.id}`)}>
+                      <td><Link className="mono strong" to={`${base}/jobs/${job.id}`}>{job.type}</Link></td>
                       <td><JobStatusBadge status={job.status} /></td>
-                      <td className="mono">{job.attempt_count}/{job.max_attempts}</td>
+                      <td className="num">{job.attempt_count} of {job.max_attempts}</td>
                       <td className="text-secondary">{relativeTime(job.run_at)}</td>
                       <td className="text-secondary">{relativeTime(job.completed_at || job.started_at || job.created_at)}</td>
                       <td onClick={(e) => e.stopPropagation()}>
@@ -139,7 +148,7 @@ export function QueueDetailPage() {
           )}
 
           {pagination.total_pages > 1 && (
-            <div className="row" style={{ justifyContent: 'center', gap: 10, marginTop: 16, flex: 'none' }}>
+            <div className="pager">
               <button
                 className="btn btn-sm"
                 disabled={pagination.page <= 1}
@@ -147,7 +156,7 @@ export function QueueDetailPage() {
               >
                 Previous
               </button>
-              <span className="text-secondary" style={{ fontSize: 12.5, alignSelf: 'center' }}>
+              <span className="text-secondary">
                 Page {pagination.page} of {pagination.total_pages} ({pagination.total} jobs)
               </span>
               <button
@@ -161,9 +170,9 @@ export function QueueDetailPage() {
           )}
         </>
       ) : (
-        <div className="panel" style={{ padding: 0 }}>
+        <div className="card table-wrap">
           {scheduledJobs.length === 0 ? (
-            <div className="empty-state">No recurring jobs configured for this queue.</div>
+            <Empty title="No schedules yet" text="A schedule creates a job from a cron expression, once per due time." />
           ) : (
             <table>
               <thead>
@@ -174,18 +183,18 @@ export function QueueDetailPage() {
                   <th>Next run</th>
                   <th>Last run</th>
                   <th>Status</th>
-                  <th></th>
+                  <th><span className="sr-only">Actions</span></th>
                 </tr>
               </thead>
               <tbody>
                 {scheduledJobs.map((sj) => (
                   <tr key={sj.id}>
-                    <td style={{ fontWeight: 600 }}>{sj.name}</td>
+                    <td className="strong">{sj.name}</td>
                     <td className="mono">{sj.cron_expression}</td>
                     <td className="mono">{sj.job_type}</td>
                     <td className="text-secondary">{relativeTime(sj.next_run_at)}</td>
                     <td className="text-secondary">{relativeTime(sj.last_run_at)}</td>
-                    <td>{sj.is_active ? 'Active' : 'Paused'}</td>
+                    <td><span className={`badge ${sj.is_active ? 'badge-completed' : 'badge-paused'}`}>{sj.is_active ? 'Active' : 'Paused'}</span></td>
                     <td>
                       <button
                         className="btn btn-sm"
@@ -214,7 +223,7 @@ export function QueueDetailPage() {
       {showRecurring && (
         <CreateRecurringModal queueId={queue.id} onClose={() => setShowRecurring(false)} onCreated={loadRecurring} />
       )}
-    </div>
+    </>
   );
 }
 
@@ -321,25 +330,25 @@ function GenericJobBody({ type, queueId, onClose, onCreated }: { type: string; q
 
       <div className="field">
         <label>Payload (JSON)</label>
-        <textarea rows={4} value={payload} onChange={(e) => setPayload(e.target.value)} className="mono" />
+          <textarea aria-label="Payload (JSON)" rows={4} value={payload} onChange={(e) => setPayload(e.target.value)} className="mono" />
       </div>
 
       {timing === 'delayed' && (
         <div className="field">
           <label>Run after (seconds)</label>
-          <input type="number" min={0} value={delaySeconds} onChange={(e) => setDelaySeconds(Number(e.target.value))} />
+          <input aria-label="Run after (seconds)" type="number" min={0} value={delaySeconds} onChange={(e) => setDelaySeconds(Number(e.target.value))} />
         </div>
       )}
       {timing === 'scheduled' && (
         <div className="field">
           <label>Run at</label>
-          <input type="datetime-local" value={runAt} onChange={(e) => setRunAt(e.target.value)} />
+          <input aria-label="Run at" type="datetime-local" value={runAt} onChange={(e) => setRunAt(e.target.value)} />
         </div>
       )}
       {timing === 'batch' && (
         <div className="field">
           <label>Number of jobs in this batch</label>
-          <input type="number" min={1} max={1000} value={batchCount} onChange={(e) => setBatchCount(Number(e.target.value))} />
+          <input aria-label="Number of jobs in this batch" type="number" min={1} max={1000} value={batchCount} onChange={(e) => setBatchCount(Number(e.target.value))} />
         </div>
       )}
 
@@ -391,18 +400,18 @@ function CreateRecurringModal({ queueId, onClose, onCreated }: { queueId: string
   }
 
   return (
-    <Modal title="New recurring job" onClose={onClose}>
+    <Modal title="New schedule" onClose={onClose}>
       <div className="field">
         <label>Name</label>
-        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="nightly-cleanup" />
+          <input aria-label="Name" value={name} onChange={(e) => setName(e.target.value)} placeholder="nightly-cleanup" />
       </div>
       <div className="field">
         <label>Cron expression (5-field, UTC)</label>
-        <input value={cron} onChange={(e) => setCron(e.target.value)} className="mono" />
+          <input aria-label="Cron expression (5-field, UTC)" value={cron} onChange={(e) => setCron(e.target.value)} className="mono" />
       </div>
       <div className="field">
         <label>Job type</label>
-        <select value={type} onChange={(e) => setType(e.target.value)}>
+          <select aria-label="Job type" value={type} onChange={(e) => setType(e.target.value)}>
           <option value="log_message">log_message</option>
           <option value="sleep">sleep</option>
           <option value="http_request">http_request</option>
@@ -410,7 +419,7 @@ function CreateRecurringModal({ queueId, onClose, onCreated }: { queueId: string
       </div>
       <div className="field">
         <label>Payload (JSON)</label>
-        <textarea rows={3} value={payload} onChange={(e) => setPayload(e.target.value)} className="mono" />
+          <textarea aria-label="Payload (JSON)" rows={3} value={payload} onChange={(e) => setPayload(e.target.value)} className="mono" />
       </div>
 
       {error && <div className="error-text">{error}</div>}

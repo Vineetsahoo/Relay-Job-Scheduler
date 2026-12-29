@@ -1,5 +1,13 @@
 server_tokens off;
 
+# Behind a TLS proxy (Caddy, a cloud load balancer) this server itself speaks plain http, so $scheme
+# would hide that the visitor used https. The API marks its session cookie Secure from this value.
+# A visitor who forges the header only changes the flag on their own cookie.
+map $http_x_forwarded_proto $visitor_proto {
+  default $scheme;
+  https   https;
+}
+
 server {
   listen 8080;
   root /usr/share/nginx/html;
@@ -39,7 +47,7 @@ server {
     proxy_set_header Host $host;
     # Overwrite, never append: the api trusts exactly one hop (TRUST_PROXY=1).
     proxy_set_header X-Forwarded-For $remote_addr;
-    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Proto $visitor_proto;
     proxy_read_timeout 1h;
   }
 
@@ -49,14 +57,14 @@ server {
     proxy_http_version 1.1;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $remote_addr;
-    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Proto $visitor_proto;
   }
 
   location /assets/ {
     add_header X-Content-Type-Options nosniff always;
     add_header X-Frame-Options DENY always;
     add_header Referrer-Policy no-referrer always;
-    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
     add_header Cache-Control "public, max-age=31536000, immutable" always;
     try_files $uri =404;
   }
@@ -65,7 +73,7 @@ server {
     add_header X-Content-Type-Options nosniff always;
     add_header X-Frame-Options DENY always;
     add_header Referrer-Policy no-referrer always;
-    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
     add_header Cache-Control "no-cache" always;
     try_files $uri /index.html;
   }

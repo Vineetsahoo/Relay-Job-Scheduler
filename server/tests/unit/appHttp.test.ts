@@ -49,10 +49,11 @@ describe('createApp without a database', () => {
     expect(await status(forgeToken({ algorithm: 'HS256', expiresIn: '1h' }))).not.toBe(401);
     expect(await status(forgeToken({ algorithm: 'HS512', expiresIn: '1h' }))).toBe(401);
     expect(await status(forgeToken({ algorithm: 'HS256' }))).toBe(401); // no exp
+    expect(await status(forgeToken({ algorithm: 'HS256', expiresIn: '1h', payload: { id: 'u', email: 'u@example.com' } }))).toBe(401); // no session
     expect(await status(forgeToken({ algorithm: 'HS256', expiresIn: '1h', secret: 'z'.repeat(40) }))).toBe(401);
     expect(await status(forgeToken({ algorithm: 'HS256', expiresIn: -10 }))).toBe(401);
     const none = `${Buffer.from('{"alg":"none","typ":"JWT"}').toString('base64url')}.${Buffer.from(
-      JSON.stringify({ id: 'u', email: 'u@example.com', exp: Math.floor(Date.now() / 1000) + 3600 })
+      JSON.stringify({ id: 'u', email: 'u@example.com', sid: 's', exp: Math.floor(Date.now() / 1000) + 3600 })
     ).toString('base64url')}.`;
     expect(await status(none)).toBe(401);
   });

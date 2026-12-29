@@ -115,6 +115,8 @@ declare global {
       project?: AuthedProject;
       /** sha256 hex of the presented API key: the rate-limit bucket, never the key itself. */
       apiKeyHash?: string;
+      /** The dashboard session behind this request (sessions.id). */
+      sessionId?: string;
     }
   }
 }

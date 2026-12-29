@@ -1,110 +1,76 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api/client';
-import { useProjects } from '../ProjectContext';
 import { Queue } from '../api/types';
-import { ProjectSwitcher } from '../components/ProjectSwitcher';
+import { useBase, usePoll } from '../app/base';
+import { Empty, PageHead, Waiting } from '../app/Layout';
 import { Modal } from '../components/Modal';
+import { useProjects } from '../ProjectContext';
+import { Icon } from '../ui/icons';
+import { Meter } from './Overview';
 
 export function QueuesPage() {
   const { activeProject } = useProjects();
-  const [queues, setQueues] = useState<Queue[]>([]);
+  const base = useBase();
   const [showCreate, setShowCreate] = useState(false);
-
-  async function load() {
-    if (!activeProject) return;
-    const res = await api.get(`/api/queues?project_id=${activeProject.id}`);
-    setQueues(res.data);
-  }
-
-  useEffect(() => {
-    load();
-    const interval = setInterval(load, 5000);
-    return () => clearInterval(interval);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeProject]);
+  const [search, setSearch] = useState('');
+  const [failed, setFailed] = useState<string | null>(null);
+  const id = activeProject?.id;
+  const { data, error, reload } = usePoll<{ data: Queue[] }>(() => (id ? api.get(`/api/queues?project_id=${id}`) : null), 5000, [id]);
 
   async function togglePause(q: Queue) {
-    await api.patch(`/api/queues/${q.id}`, { is_paused: !q.is_paused });
-    load();
+    setFailed(null);
+    try {
+      await api.patch(`/api/queues/${q.id}`, { is_paused: !q.is_paused });
+      reload();
+    } catch (err) {
+      setFailed(err instanceof Error ? err.message : 'Could not change the queue.');
+    }
   }
 
+  if (!activeProject) return <Empty title="Create a project first" text="Queues belong to a project. Use the menu to make one." />;
+  if (!data) return <Waiting error={error} retry={reload} />;
+  const queues = data.data.filter((q) => q.name.toLowerCase().includes(search.trim().toLowerCase()));
+  const create = <button className="btn btn-primary" onClick={() => setShowCreate(true)}><Icon name="plus" size={18} />New queue</button>;
+
   return (
-    <div className="fade-in">
-      <div className="topbar">
-        <div>
-          <div className="page-greeting">Manage your job queues</div>
-          <h1 className="page-title">Queues</h1>
-          <div className="page-subtitle">{activeProject ? activeProject.name : 'Select a project'}</div>
-        </div>
-        <div className="row" style={{ flex: 'none', gap: 8 }}>
-          <ProjectSwitcher />
-          {activeProject && (
-            <button className="btn btn-primary" onClick={() => setShowCreate(true)}>
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
-              </svg>
-              New queue
-            </button>
-          )}
-        </div>
-      </div>
-
-      {queues.length === 0 ? (
-        <div className="empty-state">No queues yet. Create one to start submitting jobs.</div>
+    <>
+      <PageHead title="Queues" sub={activeProject.name}>
+        {data.data.length > 0 && <input className="search" type="search" aria-label="Search queues" placeholder="Search queues" value={search} onChange={(e) => setSearch(e.target.value)} />}
+        {data.data.length > 0 && create}
+      </PageHead>
+      {failed && <p className="alert" role="alert">{failed}</p>}
+      {data.data.length === 0 ? (
+        <Empty title="No queues yet" text="A queue sets how many jobs run at once, how fast, and how they retry.">{create}</Empty>
       ) : (
-        <div className="panel" style={{ padding: 0, overflow: 'hidden' }}>
-          <table>
-            <thead>
-              <tr>
-                <th>Queue</th>
-                <th>Status</th>
-                <th>Priority</th>
-                <th>Concurrency</th>
-                <th>Retry strategy</th>
-                <th>Queued</th>
-                <th>Running</th>
-                <th>Completed</th>
-                <th>Dead letter</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {queues.map((q) => (
-                <tr key={q.id} className="clickable">
-                  <td>
-                    <Link to={`/queues/${q.id}`} style={{ fontWeight: 700 }}>{q.name}</Link>
-                  </td>
-                  <td>
-                    <span className={`tag ${q.is_paused ? 'tag-neutral' : 'tag-green'}`}>
-                      {q.is_paused ? 'Paused' : 'Active'}
-                    </span>
-                  </td>
-                  <td className="mono" style={{ fontWeight: 600 }}>{q.priority}</td>
-                  <td className="mono">{q.concurrency_limit}</td>
-                  <td>
-                    <span className="tag tag-purple">{q.strategy ?? 'fixed'}</span>
-                  </td>
-                  <td style={{ fontWeight: 600 }}>{q.queued_count ?? 0}</td>
-                  <td style={{ color: 'var(--info)', fontWeight: 600 }}>{q.running_count ?? 0}</td>
-                  <td style={{ color: 'var(--success)', fontWeight: 600 }}>{q.completed_count ?? 0}</td>
-                  <td style={{ color: 'var(--danger)', fontWeight: 600 }}>{q.dead_letter_count ?? 0}</td>
-                  <td>
-                    <button className="btn btn-sm" onClick={(e) => { e.preventDefault(); togglePause(q); }}>
-                      {q.is_paused ? 'Resume' : 'Pause'}
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <section className="card">
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Queue</th><th>Status</th><th>Priority</th><th>Slots in use</th><th>Retry</th><th>Queued</th><th>Completed</th><th>Dead</th><th><span className="sr-only">Actions</span></th></tr>
+              </thead>
+              <tbody>
+                {queues.map((q) => (
+                  <tr key={q.id}>
+                    <td><Link className="strong link-quiet" to={`${base}/queues/${q.id}`}>{q.name}</Link></td>
+                    <td><span className={`badge ${q.is_paused ? 'badge-paused' : 'badge-completed'}`}>{q.is_paused ? 'Paused' : 'Active'}</span></td>
+                    <td className="num">{q.priority}</td>
+                    <td className="num"><Meter value={q.running_count ?? 0} max={q.concurrency_limit} />{q.running_count ?? 0} of {q.concurrency_limit}</td>
+                    <td>{q.strategy ?? 'fixed'}</td>
+                    <td className="num">{q.queued_count ?? 0}</td>
+                    <td className="num">{q.completed_count ?? 0}</td>
+                    <td className="num">{q.dead_letter_count ? <Link className="link" to={`${base}/dead-letter?queue=${q.id}`}>{q.dead_letter_count}</Link> : 0}</td>
+                    <td className="right"><button className="btn btn-sm" aria-label={`${q.is_paused ? 'Resume' : 'Pause'} ${q.name}`} onClick={() => togglePause(q)}>{q.is_paused ? 'Resume' : 'Pause'}</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {queues.length === 0 && <p className="table-none">No queue matches “{search}”.</p>}
+          </div>
+        </section>
       )}
-
-      {showCreate && activeProject && (
-        <CreateQueueModal projectId={activeProject.id} onClose={() => setShowCreate(false)} onCreated={load} />
-      )}
-    </div>
+      {showCreate && <CreateQueueModal projectId={activeProject.id} onClose={() => setShowCreate(false)} onCreated={reload} />}
+    </>
   );
 }
 
@@ -147,23 +113,23 @@ function CreateQueueModal({ projectId, onClose, onCreated }: { projectId: string
     <Modal title="New queue" onClose={onClose}>
       <div className="field">
         <label>Name</label>
-        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="emails" />
+          <input aria-label="Name" value={name} onChange={(e) => setName(e.target.value)} placeholder="emails" />
       </div>
       <div className="row">
         <div className="field">
           <label>Priority (higher runs first)</label>
-          <input type="number" value={priority} onChange={(e) => setPriority(Number(e.target.value))} />
+          <input aria-label="Priority (higher runs first)" type="number" value={priority} onChange={(e) => setPriority(Number(e.target.value))} />
         </div>
         <div className="field">
           <label>Concurrency limit</label>
-          <input type="number" min={1} value={concurrency} onChange={(e) => setConcurrency(Number(e.target.value))} />
+          <input aria-label="Concurrency limit" type="number" min={1} value={concurrency} onChange={(e) => setConcurrency(Number(e.target.value))} />
         </div>
       </div>
 
       <div className="section-heading" style={{ margin: '4px 0 12px' }}>Retry policy</div>
       <div className="field">
         <label>Strategy</label>
-        <select value={strategy} onChange={(e) => setStrategy(e.target.value as any)}>
+          <select aria-label="Strategy" value={strategy} onChange={(e) => setStrategy(e.target.value as any)}>
           <option value="fixed">Fixed delay</option>
           <option value="linear">Linear backoff</option>
           <option value="exponential">Exponential backoff</option>
@@ -172,11 +138,11 @@ function CreateQueueModal({ projectId, onClose, onCreated }: { projectId: string
       <div className="row">
         <div className="field">
           <label>Base delay (seconds)</label>
-          <input type="number" min={1} value={baseDelay} onChange={(e) => setBaseDelay(Number(e.target.value))} />
+          <input aria-label="Base delay (seconds)" type="number" min={1} value={baseDelay} onChange={(e) => setBaseDelay(Number(e.target.value))} />
         </div>
         <div className="field">
           <label>Max attempts</label>
-          <input type="number" min={0} value={maxAttempts} onChange={(e) => setMaxAttempts(Number(e.target.value))} />
+          <input aria-label="Max attempts" type="number" min={0} value={maxAttempts} onChange={(e) => setMaxAttempts(Number(e.target.value))} />
         </div>
       </div>
 

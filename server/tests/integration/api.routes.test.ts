@@ -62,6 +62,22 @@ describe('api routes', () => {
     });
   });
 
+  describe('recent jobs', () => {
+    it('merges the newest jobs of every queue, names the queue, and leaves out the payload', async () => {
+      const { project, queue, auth } = await setup();
+      const second = (await request(app).post('/api/queues').set(auth).send({ project_id: project.id, name: 'second' })).body;
+      const at = (s: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, s));
+      for (let i = 0; i < 9; i++) await makeJob(db, queue.id, { created_at: at(i * 2) });
+      const newest = await makeJob(db, second.id, { created_at: at(100) });
+      const res = await request(app).get(`/api/dashboard/recent?project_id=${project.id}`).set(auth);
+      expect(res.body.data).toHaveLength(8);
+      expect(res.body.data[0]).toMatchObject({ id: newest.id, queue_name: 'second' });
+      expect(res.body.data[0]).not.toHaveProperty('payload');
+      const other = await setup();
+      expect((await request(app).get(`/api/dashboard/recent?project_id=${project.id}`).set(other.auth)).status).toBeGreaterThanOrEqual(403);
+    });
+  });
+
   describe('compressed request bodies', () => {
     it('refuses a gzip-encoded JSON body with 415 (inflate is off)', async () => {
       const { project, auth } = await setup();

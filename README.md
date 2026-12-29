@@ -1,63 +1,85 @@
-# Relay
+<div align="center">
+  <img src="docs/images/logo.svg" alt="Relay logo" width="96" height="96">
+  <h1>Relay</h1>
+  <p><strong>Jobs that never get lost.</strong><br>A self-hosted scheduler for HTTP jobs and cron. Kill a worker mid-job and the job still arrives.</p>
+  <p>
+    <img alt="Node.js 22" src="https://img.shields.io/badge/Node.js-22-0B0B0D">
+    <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-server_and_client-0B0B0D">
+    <img alt="React 19" src="https://img.shields.io/badge/React-19-0B0B0D">
+    <img alt="MongoDB 6 or newer" src="https://img.shields.io/badge/MongoDB-6.0+-0B0B0D">
+    <a href="https://github.com/Vineetsahoo/Relay-Job-Scheduler/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Vineetsahoo/Relay-Job-Scheduler/actions/workflows/ci.yml/badge.svg"></a>
+    <a href="LICENSE.md"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-7D39EB"></a>
+  </p>
+  <p>
+    <a href="#quickstart">Quickstart</a> |
+    <a href="#features">Features</a> |
+    <a href="#verify-a-delivery">Verify a delivery</a> |
+    <a href="#settings">Settings</a> |
+    <a href="docs/api.md">API</a> |
+    <a href="CONTRIBUTING.md">Contributing</a>
+  </p>
+</div>
 
-Relay is a self-hosted scheduler for HTTP jobs and cron. You POST a job, Relay delivers it to your URL with a signed request, retries failures with backoff, and keeps the history. MongoDB is the only thing it needs besides itself.
+![The home page: "Jobs that never get lost" above three cartoon workers racing jobs to an endpoint. One has just been killed and its job is waiting for the lease to run out.](docs/images/landing.webp)
 
-It is built with Node.js, TypeScript and Express on the server, MongoDB for storage, and React with Vite for the dashboard.
+## Why Relay
 
-What you get:
+Background jobs break at the worst moment: a worker crashes halfway, an endpoint goes down, two servers fire the same cron. Relay is built around those moments.
 
-- One-off, delayed and scheduled jobs, plus cron templates with time zones.
-- Signed `http` jobs: HMAC signature, retries with jittered backoff, `Retry-After` support, a dead letter queue.
-- A public `/v1` API with project API keys, batch creation and idempotency keys.
-- Per-queue concurrency limits and per-queue rate limits.
-- Leases, fencing and a reaper, so a worker killed with `kill -9` does not lose jobs.
-- An SSRF guard on every outbound request, secrets encrypted at rest, Prometheus metrics.
+- You POST a job. Relay stores it, then delivers it to your URL with a signed request.
+- If a worker dies, its lease runs out and another worker takes the job over.
+- If your endpoint is down, Relay retries with backoff. Jobs that use every attempt wait in dead letters with their last error.
 
----
+MongoDB is the only thing it needs besides itself.
 
-## Quickstart (about 5 minutes)
+## The proof
 
-You need Docker with Compose v2. Nothing else is installed on the host.
+One CI run created 2,000 jobs and killed a worker with `kill -9` every five seconds until the queue was empty.
+
+| Jobs completed | Workers killed | Jobs lost | Delivered more than once |
+|---|---|---|---|
+| 2,000 of 2,000 | 147 | 0 | 13 |
+
+Those 13 repeats are the honest part. Delivery is at least once, so your receiver must dedupe on `Relay-Job-Id`. The full results, and what is not tested, are in [docs/delivery-guarantees.md](docs/delivery-guarantees.md).
+
+## Screenshots
+
+| Kill the worker, keep the job | Every dot is a job from the test run |
+|---|---|
+| ![The word KILL -9 falling apart above a dead worker and a dropped baton with its lease counting down](docs/images/kill.webp) | ![A field of 2,000 dots turning green as jobs are delivered](docs/images/chaos.webp) |
+| **Your scroll speed is the traffic** | **The crew looks away from your password** |
+| ![Coloured dots piling up in a tank and leaving through a narrow pipe at five a second](docs/images/spike.webp) | ![The sign-in page, with three workers closing their eyes while a password is typed](docs/images/sign-in.webp) |
+| **Dashboard** | **Workers** |
+| ![Dashboard with job counts, a 24 hour chart and queue slots](docs/images/dashboard.webp) | ![Worker cards with status, load and recent activity](docs/images/workers.webp) |
+
+<p align="center">
+  <img src="docs/images/phone-home.webp" alt="Home page on a phone" width="30%">
+  <img src="docs/images/phone-dashboard.webp" alt="Dashboard on a phone" width="30%">
+  <img src="docs/images/phone-sign-in.webp" alt="Sign-in page on a phone" width="30%">
+</p>
+
+## Quickstart
+
+You need Docker with Compose v2.
 
 ```bash
-git clone https://github.com/Vineetsahoo/relay-job-scheduler.git
-cd relay-job-scheduler
+git clone https://github.com/Vineetsahoo/Relay-Job-Scheduler.git
+cd Relay-Job-Scheduler
 cp .env.example .env
-```
-
-Put two generated secrets in `.env`. Compose refuses to start without them.
-
-```bash
 sed -i "s|^JWT_SECRET=.*|JWT_SECRET=$(openssl rand -base64 32)|; s|^RELAY_ENCRYPTION_KEY=.*|RELAY_ENCRYPTION_KEY=$(openssl rand -base64 32)|" .env
 docker compose up -d --build
 ```
 
-This starts MongoDB (a single-node replica set on the compose network, not published), a one-shot `migrate` service, the API, two workers and the dashboard. The API and workers wait for `migrate` to finish, because both refuse to start on a database that has not been migrated.
+This starts MongoDB, a one-shot `migrate` service, the API, two workers and the website with its dashboard. Then:
 
-Then, in the dashboard at <http://localhost:5173>:
+1. Open <http://localhost:5173/sign-up> and create your account. The first account sets up the install, and sign-up closes behind it.
+2. Create a project. Its signing secret is shown once, so copy it.
+3. In **Settings**, create an API key. It is also shown once.
+4. In **Queues**, create a queue called `demo`.
 
-1. Register. The first account also creates your organization. Once a user exists, registration closes (see `ALLOW_REGISTRATION` below).
-2. Click **+ New project**. The dialog shows the project's signing secret. It is shown once, so copy it now.
-3. Open **Settings** and click **Create key**. The API key (`rk_live_...`) is also shown once.
-4. Open **Queues** and create a queue called `demo`.
+Want to look before you install? Every install has a sample dashboard at `/demo`. It runs on made-up jobs in your browser and needs no account.
 
-Relay will not deliver to private addresses unless you allow them. To try it without an outside receiver, start the demo echo receiver that ships in this repo. Add these two lines to `.env`:
-
-```
-RELAY_SIGNING_SECRET=<the signing secret from step 2>
-RELAY_ALLOWED_HOSTS=echo-receiver
-```
-
-```bash
-docker compose up -d                              # recreates api and workers with the new setting
-docker compose --profile demo up -d echo-receiver
-```
-
-(Pass `--profile demo` only together with a service name. Giving `--profile` on the command line makes Compose ignore `COMPOSE_PROFILES` from `.env`, so a bare `docker compose --profile demo up -d` would leave out MongoDB.)
-
-`scripts/smoke.sh` runs exactly these steps from the command line and checks that the job completes. CI runs it on every push.
-
-## Send your first job
+### Send a job
 
 ```bash
 export RELAY_KEY=rk_live_...        # the key from Settings
@@ -69,87 +91,66 @@ curl -sS -X POST http://localhost:5173/v1/queues/demo/jobs \
   -d '{
     "type": "http",
     "payload": {
-      "url": "http://echo-receiver:8080/hook",
+      "url": "https://example.com/hooks/relay",
       "method": "POST",
       "body": { "hello": "relay" }
     }
   }'
 ```
 
-The response is `201` with the job, including its `id` and `status` (`queued`). Poll it until it finishes:
+The answer is `201` with the job and its `id`. Check on it with:
 
 ```bash
 curl -sS http://localhost:5173/v1/jobs/<id> -H "Authorization: Bearer $RELAY_KEY"
 ```
 
-Sending the same `Idempotency-Key` again returns the existing job with `200` and `"deduplicated": true`. For a real target, put its public URL in `payload.url`. The full route list is in [docs/api.md](docs/api.md).
+Sending the same `Idempotency-Key` again returns the job you already have, with `"deduplicated": true`.
 
----
+<details>
+<summary><strong>No endpoint to test with? Use the bundled receiver</strong></summary>
 
-## Delivery guarantees
+Relay does not deliver to private addresses unless you allow them. Add two lines to `.env`:
 
-Relay delivers each `http` job at least once. It does not promise exactly once, and no HTTP scheduler can: if the receiver does the work and the connection drops before Relay sees the `2xx`, Relay has to try again.
+```
+RELAY_SIGNING_SECRET=<the signing secret from step 2>
+RELAY_ALLOWED_HOSTS=echo-receiver
+```
 
-How a job survives a crash:
+```bash
+docker compose up -d                              # restarts api and workers with the new setting
+docker compose --profile demo up -d echo-receiver
+```
 
-- A worker claims a job in one atomic update that also bumps the job's `fence` number and sets a lease. The lease lasts the job timeout plus 30 seconds (the timeout defaults to 300 s, maximum 900 s). The worker renews it every `min((timeout + 30 s) / 3, 5 s)`.
-- Every write that ends an attempt (complete, fail, release, lost) is filtered on the job's id, its `fence` and `status: running`. A worker that was slow, paused or partitioned holds an old fence, so its late write matches nothing and is dropped.
-- Every worker runs a reaper every 10 seconds. A running job whose lease has passed, judged on the database clock, is ended as a lost attempt and retried under the normal retry policy. A lost attempt counts toward `max_attempts`.
+Then use `http://echo-receiver:8080/hook` as the job's `url`. Always give the service name after `--profile demo`: with the flag alone, Compose ignores `COMPOSE_PROFILES` from `.env` and leaves out MongoDB.
 
-What a duplicate looks like: the receiver sees two requests with the same `Relay-Job-Id` and different `Relay-Attempt` values. That happens when an attempt reached the receiver but the worker died, or was fenced out, before it recorded the result. Relay sends no separate idempotency header on delivery. **Your receiver must dedupe on `Relay-Job-Id`.** (The `Idempotency-Key` on job creation only prevents creating the same job twice.)
+`scripts/smoke.sh` runs these steps and checks that the job completes. CI runs it on every push.
 
-Headers on every delivery: `Relay-Job-Id`, `Relay-Attempt` (starts at 1), `Relay-Queue` (URL-encoded queue name), `Relay-Timestamp`, `Relay-Signature`. `Content-Type: application/json` is added when there is a body.
+</details>
 
-How the receiver's answer is read:
+## Features
 
-| Response | Result |
+| Area | What you get |
 |---|---|
-| 2xx | Completed. The first 4096 bytes of the body are stored. |
-| 429, 503 | Retried. A `Retry-After` header sets the delay (capped by the queue's `max_delay_seconds`). |
-| other 5xx, network error, timeout | Retried by the retry policy. |
-| other 4xx | Not retried. The job goes to the dead letter queue. |
-| any non-2xx with `Relay-No-Retry: true` | Not retried. |
-| 307, 308 | Followed, up to 3 redirects. Each target goes through the SSRF check. User headers are dropped on a cross-origin redirect. |
-| 301, 302, 303 | Not followed. These turn a POST into a GET, so the event would never arrive. Dead-lettered as `unsupported_redirect`. |
+| **Delivery** | One-off, delayed and scheduled jobs. Fixed, linear or exponential retries with jitter, and `Retry-After` support |
+| **Crash recovery** | Leases, fencing numbers and a reaper. A dead worker's job is retried and its late writes are refused |
+| **Cron** | Time zones, and one run per due time however many workers you have |
+| **Queues** | Priority, concurrency limit and rate limit for each queue |
+| **Dead letters** | Failed jobs kept with their last error, to retry or discard |
+| **Security** | Signed requests, an SSRF guard, secrets encrypted at rest, API keys stored as hashes |
+| **Accounts** | Sign-in with an HttpOnly cookie, password change, a list of signed-in devices and remote sign-out |
+| **Operations** | Prometheus metrics, `/health` and `/ready`, and written runbooks |
 
-The request body is capped at 262144 bytes of UTF-8. Retries are fixed, linear or exponential, with plus or minus 20% jitter on the last two.
+### Not built yet
 
-### What is verified
+- Exactly-once delivery. No HTTP scheduler can promise it.
+- Inviting other people into your organization, and password reset by email. See [accounts](#accounts) for the reset command.
+- Removing old job history by itself. The [runbook](docs/runbooks.md) shows how to clear it.
 
-Statements about reliability are only worth something if they are tested, so here is what is and is not.
+## Verify a delivery
 
-- CI runs the typecheck, lint, unit tests and integration tests against real MongoDB 6.0 and 7.0 (a replica set). The integration tests drive claim, lease, reaper, slots, cron and delivery directly against the database.
-- CI builds the compose stack and runs `scripts/smoke.sh`: register, project, API key, queue, signed job to the echo receiver, status `completed`.
-- A chaos workflow, started by hand from the Actions tab, runs `scripts/chaos.ts`. It starts the API and three workers, creates 2000 jobs against a receiver with random latency, and `kill -9`s a worker every 5 seconds (replacing it each time). Afterwards it asserts the guarantees below. It is manual because a run takes up to 40 minutes.
+Every request carries `Relay-Timestamp` and `Relay-Signature: v1=<hex>`. The hex is `HMAC-SHA256(secret, "<timestamp>.<raw body>")` with your project's signing secret. For 24 hours after a rotation the header holds two entries joined by a comma. Accept either.
 
-Result of CI run 52228778530 on the final commit (2000 jobs, 147 `kill -9`s of workers, one every 5 seconds). All 8 assertions passed.
-
-| Measure | Result |
-|---|---|
-| Jobs completed | 2000 |
-| Jobs dead-lettered | 0 |
-| Jobs lost | 0 |
-| Jobs completed without a 2xx at the receiver | 0 |
-| Executions recovered by the reaper after a kill | 14 |
-| Jobs with more than one attempt | 197 |
-| Duplicate deliveries (acknowledged more than once) | 13 |
-| `running_count` and slot drift at the end | 0 (no settling needed) |
-| Create-to-complete latency | p50 33.1 s, p95 409.7 s |
-| Total run time | 748 s |
-
-The latency is high because a worker dies every 5 seconds, and a killed worker's attempt is only retried once its lease runs out. The lease is the job timeout plus 30 s counted from the last renewal, so with the default 300 s timeout that is up to about 5.5 minutes. The 13 duplicates are expected under at-least-once delivery; they are the reason the receiver has to dedupe. An earlier run (118 kills) caught a rare leak of the queue slot counter, which the reconcile pass now repairs; see [design-decisions.md](docs/design-decisions.md).
-
-What is not verified: there is no test on MongoDB older than 6.0, no multi-node cluster failover test, and the dashboard has no automated tests beyond lint and build.
-
----
-
-## Verifying signatures
-
-Each delivery carries `Relay-Timestamp` (unix seconds) and `Relay-Signature: v1=<hex>`, where the hex is `HMAC-SHA256(secret, "<timestamp>.<raw body>")`. The secret is the project's signing secret. During the 24 hours after a rotation the header holds two entries joined by a comma, one per active secret, and a receiver should accept any match.
-
-Verify against the raw bytes you received, not a re-serialized copy of the parsed JSON. Reject timestamps more than 300 seconds from your clock, and compare in constant time.
-
-Node:
+Check the raw bytes you received, not a re-serialized copy of the JSON.
 
 ```js verify-snippet
 const crypto = require('crypto');
@@ -195,17 +196,28 @@ def verify_relay(raw_body: bytes, headers: dict, secret: str) -> bool:
     return ok
 ```
 
-Both snippets are run by the unit tests in `server/tests/unit/readmeSnippets.test.ts` against signatures made by the server's own signing code. A request with no body is signed as the empty string, so `rawBody` is empty and the check still works.
+The unit tests run both snippets against signatures made by the server.
 
----
+## Accounts
 
-## Configuration
+`ALLOW_REGISTRATION` decides who can sign up: `true` (the default) lets the first person in and then closes, `always` keeps it open, `false` closes it.
 
-Set these in `.env` for compose, or in `server/.env` when running from source. Compose passes the server variables through to the API, workers and migrate service.
+Relay sends no email, so a forgotten password is reset on the server. This prints a new password once and signs that account out everywhere:
+
+```bash
+docker compose run --rm api dist/resetPassword.js you@example.com
+```
+
+## Settings
+
+Only two are required. Compose will not start without them.
+
+<details>
+<summary><strong>All settings</strong></summary>
 
 | Variable | Default | Required | What it does |
 |---|---|---|---|
-| `JWT_SECRET` | none | yes | Signs dashboard session tokens (HS256, 7-day expiry). At least 32 bytes. |
+| `JWT_SECRET` | none | yes | Signs dashboard session tokens. At least 32 bytes. |
 | `RELAY_ENCRYPTION_KEY` | none | yes | Base64 of exactly 32 bytes. Encrypts signing secrets and job header values at rest (AES-256-GCM). Back it up: without it those values cannot be read. |
 | `MONGODB_URI` | `mongodb://localhost:27017` (compose: `mongodb://mongo:27017/?replicaSet=rs0`) | no | MongoDB connection string. MongoDB 6.0 or newer. |
 | `MONGODB_DB` | `job_scheduler` | no | Database name. |
@@ -213,8 +225,8 @@ Set these in `.env` for compose, or in `server/.env` when running from source. C
 | `ALLOW_REGISTRATION` | `true` | no | `true`: open only while no user exists. `false`: closed. `always`: always open. |
 | `RELAY_ALLOWED_HOSTS` | empty | no | Comma-separated hostnames exempt from the private-address block. Exact match, case-insensitive, no ports. |
 | `RELAY_ALLOW_PRIVATE_TARGETS` | `false` | no | `true` lets jobs reach private addresses. Link-local and cloud metadata addresses stay blocked. |
-| `DASHBOARD_ORIGIN` | `http://localhost:5173` | no | The one origin allowed by CORS on `/api`. Not used by the bundled single-origin setup. |
-| `TRUST_PROXY` | `false` (compose: `1`) | no | Whether to believe `X-Forwarded-For`: `false`, `true`, or the number of proxy hops. Decides the client IP used by login rate limits. |
+| `DASHBOARD_ORIGIN` | `http://localhost:5173` | no | The one other origin that may call `/api` with a session. The bundled setup does not need it. |
+| `TRUST_PROXY` | `false` (compose: `1`) | no | Whether to believe `X-Forwarded-For`: `false`, `true`, or the number of proxy hops. Decides the client IP used by login rate limits, and whether the session cookie is marked `Secure`. |
 | `METRICS_TOKEN` | empty | no | When set, `/metrics` needs `Authorization: Bearer <token>`. When empty, `/metrics` answers loopback peers only. |
 | `WORKER_METRICS_PORT` | `9464` | no | Port of each worker's `/metrics` and `/health`. |
 | `V1_RATE_LIMIT_PER_SEC` | `50` | no | Requests per second per API key on `/v1`. Integer, at least 1. |
@@ -225,54 +237,69 @@ Set these in `.env` for compose, or in `server/.env` when running from source. C
 
 Compose-only variables, also in `.env.example`: `CLIENT_PORT` (host port of the dashboard, default 5173), `TRUSTED_PROXY_CIDR` (see [docs/deployment.md](docs/deployment.md)), `WORKER_REPLICAS` (default 2), `COMPOSE_PROFILES` (`bundled-mongo`), and for the demo receiver `RELAY_SIGNING_SECRET` and `FAIL_RATE`.
 
-The API and workers exit at startup with a readable message if a required value is missing or malformed.
+Compose also reads `CLIENT_PORT` (default 5173), `TRUSTED_PROXY_CIDR` (see [docs/deployment.md](docs/deployment.md)), `WORKER_REPLICAS` (default 2), `COMPOSE_PROFILES` (`bundled-mongo`), and for the demo receiver `RELAY_SIGNING_SECRET` and `FAIL_RATE`.
 
----
+</details>
 
-## Running from source
+## How it fits together
 
-You need Node.js 22 and a MongoDB 6.0+ you can reach (local, Docker, or Atlas).
+```mermaid
+flowchart LR
+  B[Browser] -->|website and dashboard| N[nginx]
+  S[Your services] -->|"/v1, API key"| N
+  N -->|"/api and /v1"| A[API: Express]
+  A --> M[(MongoDB)]
+  W[Workers: claim, renew, reap] --> M
+  W -->|signed request| E[Your endpoint]
+```
+
+| Part | Tools |
+|---|---|
+| Website and dashboard | React 19, TypeScript, Vite, GSAP, Lenis, two components from React Bits |
+| Server | Node.js, Express, Zod |
+| Database | MongoDB |
+| Tests | Jest, Vitest, a chaos test, on real MongoDB 6 and 7 in CI |
+
+## Run it from source
+
+You need Node.js 22 and MongoDB 6.0 or newer.
 
 ```bash
+# API on http://localhost:4000
 cd server
-cp .env.example .env         # set JWT_SECRET and RELAY_ENCRYPTION_KEY (openssl rand -base64 32)
+cp .env.example .env         # set JWT_SECRET and RELAY_ENCRYPTION_KEY
 npm ci
-npm run migrate              # indexes and schema; required before the API or a worker will start
-npm run dev                  # API on http://localhost:4000
-npm run worker               # in a second terminal; run it again to add workers
+npm run migrate
+npm run dev
+npm run worker               # in a second terminal
 ```
 
 ```bash
+# Website on http://localhost:5173
 cd client
-cp .env.example .env         # VITE_API_URL=http://localhost:4000
-npm install
-npm run dev                  # dashboard on http://localhost:5173
+cp .env.example .env
+npm ci
+npm run dev
 ```
 
-The dev server runs on port 5173, which matches the default `DASHBOARD_ORIGIN`. To send jobs to a receiver on your own machine, set `RELAY_ALLOW_PRIVATE_TARGETS=true` in `server/.env`.
+`npm run seed` in `server/` fills an empty database with sample projects and a login, `admin@demo.com` with `demo1234`. The password is public, so never seed a server that others can reach.
 
-Tests, from `server/`:
+[CONTRIBUTING.md](CONTRIBUTING.md) covers tests and how to send a change.
 
-```bash
-npm run typecheck
-npm run lint
-npm run test:unit
-npm run test:integration     # starts an in-memory MongoDB, or uses MONGO_URL if you set it
-```
+## Documentation
 
-Run `npm run migrate` again after pulling a new version. It is safe to repeat.
+| Read this | For |
+|---|---|
+| [docs/api.md](docs/api.md) | The `/v1` API and the dashboard API |
+| [docs/deployment.md](docs/deployment.md) | A server with HTTPS, backups, a checklist |
+| [docs/delivery-guarantees.md](docs/delivery-guarantees.md) | What happens to a job when things fail, and what is tested |
+| [docs/architecture.md](docs/architecture.md) | The parts and the life of a job |
+| [docs/design-decisions.md](docs/design-decisions.md) | Why it is built this way |
+| [docs/website.md](docs/website.md) | The website's design, its scenes and how to change them |
+| [docs/runbooks.md](docs/runbooks.md) | Upgrades, stuck jobs, secret rotation, alerts |
+| [docs/er-diagram.md](docs/er-diagram.md) | The data model |
+| [CHANGELOG.md](CHANGELOG.md) | What changed |
 
----
+## Licence
 
-## Architecture and more
-
-- [docs/architecture.md](docs/architecture.md): components, job lifecycle, reliability mechanisms
-- [docs/design-decisions.md](docs/design-decisions.md): why it is built this way
-- [docs/api.md](docs/api.md): the dashboard API and the `/v1` API
-- [docs/deployment.md](docs/deployment.md): putting it on a server with HTTPS
-- [docs/runbooks.md](docs/runbooks.md): upgrades, slot drift, poison jobs, secret rotation, alerts
-- [docs/er-diagram.md](docs/er-diagram.md): data model
-- [CHANGELOG.md](CHANGELOG.md): what changed in 2.0.0
-- [docs/reports/](docs/reports): the course reports this project started from
-
-The dashboard polls the API every few seconds. It does not use live push.
+[MIT](LICENSE.md). Two animation components in `client/src/vendor/react-bits` come from React Bits under its own licence, which is kept beside them.

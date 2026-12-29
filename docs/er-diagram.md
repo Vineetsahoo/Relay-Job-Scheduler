@@ -8,6 +8,7 @@ The original PostgreSQL schema is preserved in `db/schema.sql` for reference.
 ```mermaid
 erDiagram
     USERS ||--o{ ORGANIZATION_MEMBERS : "belongs to"
+    USERS ||--o{ SESSIONS : "is signed in with"
     ORGANIZATIONS ||--o{ ORGANIZATION_MEMBERS : "has"
     ORGANIZATIONS ||--o{ PROJECTS : "owns"
     PROJECTS ||--o{ QUEUES : "owns"
@@ -29,6 +30,13 @@ erDiagram
         varchar password_hash
         varchar name
         timestamptz created_at
+    }
+    SESSIONS {
+        uuid id PK
+        uuid user_id FK
+        varchar user_agent
+        timestamptz created_at
+        timestamptz expires_at
     }
     ORGANIZATIONS {
         uuid id PK

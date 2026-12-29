@@ -1,5 +1,6 @@
 import { ReactNode, useEffect, useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { Icon } from '../ui/icons';
 
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
@@ -72,18 +73,9 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
         tabIndex={-1}
         onClick={e => e.stopPropagation()}
       >
-        <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:22 }}>
-          <h3 id={titleId} className="modal-title" style={{ margin:0 }}>{title}</h3>
-          <button onClick={onClose} aria-label="Close" data-modal-close style={{
-            background:'rgba(255,255,255,0.06)', border:'1px solid rgba(255,255,255,0.08)',
-            borderRadius:8, width:28, height:28, cursor:'pointer',
-            display:'flex', alignItems:'center', justifyContent:'center',
-            color:'var(--text-secondary)', flexShrink:0,
-          }}>
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
-              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
-            </svg>
-          </button>
+        <div className="modal-head">
+          <h2 id={titleId} className="modal-title">{title}</h2>
+          <button onClick={onClose} aria-label="Close" data-modal-close><Icon name="close" size={18} /></button>
         </div>
         {children}
       </div>

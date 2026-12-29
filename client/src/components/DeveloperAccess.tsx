@@ -121,11 +121,8 @@ export function DeveloperAccess({
   }
 
   return (
-    <div className="panel fade-in-2 dev-access" style={{ gridColumn: '1 / -1' }}>
-      <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--text-primary)', marginBottom: 4 }}>
-        Developer access
-      </div>
-      <div className="panel-underline" style={{ marginBottom: 20 }} />
+    <div className="card dev-access">
+      <h2>Developer access</h2>
 
       {!canManage && (
         <div className="notice" role="status">
@@ -142,7 +139,7 @@ export function DeveloperAccess({
       <section className="access-section" aria-labelledby="api-key-heading">
         <div className="access-head">
           <div>
-            <h4 id="api-key-heading" className="access-title">API key</h4>
+            <h3 id="api-key-heading" className="access-title">API key</h3>
             <p className="access-help">Authenticates requests to the /v1 API for this project.</p>
           </div>
           {canManage && (
@@ -179,7 +176,7 @@ export function DeveloperAccess({
       <section className="access-section" aria-labelledby="signing-secret-heading">
         <div className="access-head">
           <div>
-            <h4 id="signing-secret-heading" className="access-title">Signing secret</h4>
+            <h3 id="signing-secret-heading" className="access-title">Signing secret</h3>
             <p className="access-help">
               Signs every HTTP delivery. Your receiver verifies the <span className="mono">Relay-Signature</span> header with it.
             </p>
@@ -214,7 +211,7 @@ export function DeveloperAccess({
       <section className="access-section" aria-labelledby="quickstart-heading" style={{ borderBottom: 'none', paddingBottom: 0 }}>
         <div className="access-head">
           <div>
-            <h4 id="quickstart-heading" className="access-title">Quickstart</h4>
+            <h3 id="quickstart-heading" className="access-title">Quickstart</h3>
             <p className="access-help">
               Set <span className="mono">RELAY_API_KEY</span> to your key, then queue an HTTP job
               {firstQueue ? <> on <span className="mono" translate="no">{firstQueue}</span></> : <>. Replace <span className="mono">your-queue</span> with a queue name</>}.

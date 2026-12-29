@@ -102,4 +102,50 @@ router.get(
   })
 );
 
+const RECENT_LIMIT = 8;
+
+// GET /api/dashboard/recent?project_id=...
+// The newest jobs across the project's queues. Each queue is read through its {queue_id, created_at}
+// index and capped, so the cost depends on the number of queues, not on the number of jobs.
+router.get(
+  '/recent',
+  asyncHandler(async (req, res) => {
+    const projectId = requiredQueryString(req, 'project_id');
+    await assertProjectAccess(req.user!.id, projectId);
+
+    const db = getDb();
+    const queues = await db.collection('queues').find({ project_id: projectId }, { projection: { id: 1, name: 1 } }).toArray();
+    const perQueue = await Promise.all(
+      queues.map(async (q) => {
+        const jobs = await db
+          .collection('jobs')
+          .find(
+            { queue_id: q.id },
+            { projection: { id: 1, type: 1, status: 1, attempt_count: 1, max_attempts: 1, created_at: 1, started_at: 1, completed_at: 1 } }
+          )
+          .sort({ created_at: -1 })
+          .limit(RECENT_LIMIT)
+          .toArray();
+        return jobs.map((j) => ({
+          id: j.id as string,
+          queue_id: q.id as string,
+          queue_name: q.name as string,
+          type: j.type as string,
+          status: j.status as string,
+          attempt_count: j.attempt_count as number,
+          max_attempts: j.max_attempts as number,
+          created_at: j.created_at as Date,
+          started_at: (j.started_at ?? null) as Date | null,
+          completed_at: (j.completed_at ?? null) as Date | null,
+        }));
+      })
+    );
+    const data = perQueue
+      .flat()
+      .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
+      .slice(0, RECENT_LIMIT);
+    res.json({ data });
+  })
+);
+
 export default router;

@@ -11,7 +11,7 @@ import deadLetterRoutes from './routes/deadLetter';
 import dashboardRoutes from './routes/dashboard';
 import { requireAuth } from './middleware/auth';
 import { errorHandler } from './middleware/errors';
-import { createEmailRateLimiter, createIpRateLimiter } from './middleware/ipRateLimit';
+import { createEmailRateLimiter, createIpRateLimiter, createRateLimiter } from './middleware/ipRateLimit';
 import { getDb } from './db/client';
 import { assertSchemaVersion, SCHEMA_VERSION } from './db/migrations';
 import { createV1Router } from './api/v1';
@@ -110,7 +110,8 @@ export function createApp(cfg: AppConfig = config): Express {
   // every caller; the function form sends no Access-Control-Allow-Origin at all to other origins.
   app.use(
     '/api',
-    cors({ origin: (origin, cb) => cb(null, origin === cfg.dashboardOrigin) }),
+    // credentials: the dashboard may be served from another port in development and still send its cookie.
+    cors({ origin: (origin, cb) => cb(null, origin === cfg.dashboardOrigin), credentials: true }),
     express.json({ limit: '1mb', inflate: false }),
     (_req, res, next) => {
       res.setHeader('Cache-Control', 'no-store');
@@ -128,6 +129,7 @@ export function createApp(cfg: AppConfig = config): Express {
       createEmailRateLimiter({ max: AUTH_ATTEMPTS_PER_MINUTE, windowMs: 60_000 }),
     ],
     registerLimiter: createIpRateLimiter({ max: AUTH_ATTEMPTS_PER_MINUTE, windowMs: 60_000 }),
+    passwordLimiter: createRateLimiter({ max: AUTH_ATTEMPTS_PER_MINUTE, windowMs: 60_000, key: (req) => req.user?.id }),
   });
   app.use('/api/auth', authRouter);
   app.use('/api', requireAuth, projectRoutes);

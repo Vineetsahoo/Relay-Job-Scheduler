@@ -1,3 +1,4 @@
+import jwt from 'jsonwebtoken';
 import request from 'supertest';
 import { Db } from 'mongodb';
 import { startTestDb, resetDb, stopTestDb, testDbConnection } from '../helpers/db';
@@ -378,7 +379,8 @@ describe('api security', () => {
   describe('JWT (S9)', () => {
     it('HS256 token is accepted; HS512, alg none and a token without exp are rejected', async () => {
       const { owner } = await setup();
-      const payload = { id: owner.user.id, email: owner.user.email };
+      const { sid } = jwt.decode(owner.token) as { sid: string };
+      const payload = { id: owner.user.id, email: owner.user.email, sid };
       const status = async (t: string) => (await request(app).get('/api/organizations').set(bearer(t))).status;
       expect(await status(forgeToken({ payload, algorithm: 'HS256', expiresIn: '1h' }))).toBe(200);
       expect(await status(forgeToken({ payload, algorithm: 'HS512', expiresIn: '1h' }))).toBe(401);

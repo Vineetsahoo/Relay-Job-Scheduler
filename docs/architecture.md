@@ -17,9 +17,9 @@ flowchart TB
     end
 
     subgraph api_tier["API Server (Express)"]
-        auth["Auth routes<br/>(register/login, JWT)"]
+        auth["Auth routes<br/>(register/login, sessions)"]
         crud["Project / Queue / Job routes<br/>(validation, pagination, RBAC-lite)"]
-        dashboard_routes["Dashboard routes<br/>(summary, throughput)"]
+        dashboard_routes["Dashboard routes<br/>(summary, throughput, recent)"]
         v1["/v1 public API<br/>(API key, rate limit, batch, schedules)"]
     end
 
@@ -51,7 +51,7 @@ flowchart TB
 ## Component responsibilities
 
 **API server** (`server/src/index.ts` + `routes/`)
-Stateless Express app. Handles auth (JWT), project/queue/job CRUD,
+Stateless Express app. Handles auth (cookie sessions), project/queue/job CRUD,
 validation (Zod), pagination, and read-only dashboard aggregation queries.
 Any number of instances can run behind a load balancer — it holds no
 in-memory state, so horizontal scaling is a non-issue.

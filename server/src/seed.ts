@@ -159,7 +159,7 @@ export async function seed(db: Db, opts: { force: boolean }) {
   // Optionally wipe collections for a fresh seed
   if (FORCE) {
     console.log('⚠  --force: wiping existing demo data…');
-    for (const col of ['users','organizations','organization_members','projects','queues','retry_policies','workers','worker_heartbeats','jobs','job_executions','scheduled_jobs','dead_letter_entries','queue_slot_reservations']) {
+    for (const col of ['users','sessions','organizations','organization_members','projects','queues','retry_policies','workers','worker_heartbeats','jobs','job_executions','scheduled_jobs','dead_letter_entries','queue_slot_reservations']) {
       await db.collection(col).deleteMany({});
     }
   }

@@ -6,8 +6,8 @@ import { MONGO_TIMEOUTS } from '../../src/db/client';
 const has = (collection: string, key: Record<string, number>) =>
   INDEX_SPECS.find((s) => s.collection === collection && JSON.stringify(s.key) === JSON.stringify(key));
 
-describe('schema v4', () => {
-  it('is version 4', () => expect(SCHEMA_VERSION).toBe(4));
+describe('schema v5', () => {
+  it('is version 5', () => expect(SCHEMA_VERSION).toBe(5));
 
   it('has id indexes on the lookup collections (unique only for slot reservations)', () => {
     for (const c of ['job_executions', 'workers', 'dead_letter_entries', 'retry_policies']) {
@@ -16,6 +16,11 @@ describe('schema v4', () => {
     }
     expect(has('queue_slot_reservations', { id: 1 })!.options?.unique).toBe(true);
     expect(has('queue_slot_reservations', { queue_id: 1 })).toBeDefined();
+  });
+
+  it('has the session indexes, with expiry left to MongoDB', () => {
+    expect(has('sessions', { id: 1 })!.options?.unique).toBe(true);
+    expect(has('sessions', { expires_at: 1 })!.options?.expireAfterSeconds).toBe(0);
   });
 
   it('has the job-list indexes', () => {

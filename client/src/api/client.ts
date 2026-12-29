@@ -5,13 +5,18 @@ export const API_URL: string =
 /** Absolute base for snippets shown to the user (API_URL may be empty = same origin). */
 export const PUBLIC_API_URL: string = API_URL || window.location.origin;
 
-function getToken(): string | null {
-  return localStorage.getItem('token');
+type Transport = (method: string, path: string, body: any) => Promise<any>;
+let transport: Transport | null = null;
+
+/** Answers every call from `t` instead of the network. The sample dashboard uses it; null restores the API. */
+export function setTransport(t: Transport | null) {
+  transport = t;
 }
 
-export function setToken(token: string | null) {
-  if (token) localStorage.setItem('token', token);
-  else localStorage.removeItem('token');
+let signedOut: () => void = () => undefined;
+/** Called when the API says the session is over. */
+export function onSignedOut(fn: () => void) {
+  signedOut = fn;
 }
 
 export interface FieldIssue {
@@ -31,24 +36,37 @@ export class ApiRequestError extends Error {
 }
 
 async function request(path: string, options: RequestInit = {}) {
-  const token = getToken();
-  const res = await fetch(`${API_URL}${path}`, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(options.headers || {}),
-    },
-  });
+  if (transport) {
+    return transport(options.method ?? 'GET', path, typeof options.body === 'string' ? JSON.parse(options.body) : undefined);
+  }
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}${path}`, {
+      ...options,
+      credentials: 'include', // the session cookie
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Relay-Client': 'dashboard', // required by the API on writes that use the cookie (CSRF)
+        ...(options.headers || {}),
+      },
+    });
+  } catch {
+    throw new ApiRequestError(0, 'Relay’s API did not answer. Check that it is running, then try again.');
+  }
 
   if (res.status === 204) return null;
 
   const body = await res.json().catch(() => null);
   if (!res.ok) {
-    const message = body?.error || `Request failed with status ${res.status}`;
+    if (res.status === 401 && !path.startsWith('/api/auth/login')) signedOut();
+    const wait = Number(res.headers.get('Retry-After'));
+    const message =
+      res.status === 429 && wait ? `Too many attempts. Try again in ${wait} seconds.` : body?.error || `Request failed with status ${res.status}`;
     const details: FieldIssue[] = Array.isArray(body?.details) ? body.details : [];
     throw new ApiRequestError(res.status, message, details);
   }
+  // A static host answers unknown paths with the page itself.
+  if (body === null) throw new ApiRequestError(0, 'There is no Relay API at this address.');
   return body;
 }
 

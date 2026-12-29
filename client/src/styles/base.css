@@ -1,0 +1,92 @@
+/* Shared by the website, the sign-in pages and the dashboard. */
+:root {
+  --ink: #0b0b0d;
+  --ink-2: #17171b;
+  --ink-3: #232329;
+  --lime: #c6ff33;
+  --violet: #7d39eb;
+  --violet-deep: #5b1fc4;
+  --paper: #f4f3f7;
+  --white: #fff;
+  --mute: #55525f;
+  --mute-dark: #a9a6b4;
+  --line: #e4e2ea;
+  --line-dark: #2e2e36;
+  --red: #d92d4a;
+  --red-soft: #ffe1e6;
+  --red-ink: #9b0e2a;
+
+  --display: 'Anton', 'Haettenschweiler', 'Impact', sans-serif;
+  --font: 'Inter Tight Variable', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, monospace;
+
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: 15px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: inherit; text-decoration: none; }
+button, input, select, textarea { font: inherit; }
+button { cursor: pointer; border: 0; background: none; color: inherit; }
+img, svg, canvas { display: block; max-width: 100%; }
+code, pre, .mono { font-family: var(--font-mono); }
+::selection { background: var(--lime); color: var(--ink); }
+:focus-visible { outline: 3px solid var(--violet); outline-offset: 3px; }
+.on-violet :focus-visible, .on-ink :focus-visible { outline-color: var(--lime); }
+
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+}
+.skip-link {
+  position: fixed; left: 12px; top: -80px; z-index: 200; padding: 12px 18px;
+  background: var(--ink); color: var(--lime); border-radius: 12px; font-weight: 600;
+}
+.skip-link:focus { top: 12px; }
+
+/* Pills: the one button shape on the site and in the dashboard. */
+.pill {
+  display: inline-flex; align-items: center; justify-content: center; gap: 10px;
+  min-height: 48px; padding: 0 24px; border-radius: 999px;
+  font-weight: 650; font-size: 15px; white-space: nowrap;
+  transition: transform 160ms var(--ease-out), background-color 160ms ease, color 160ms ease;
+}
+.pill:active { transform: scale(0.97); }
+.pill:disabled { opacity: 0.5; cursor: not-allowed; }
+.pill-ink { background: var(--ink); color: var(--white); }
+.pill-lime { background: var(--lime); color: var(--ink); }
+.pill-violet { background: var(--violet); color: var(--white); }
+.pill-line { box-shadow: inset 0 0 0 2px currentColor; }
+@media (hover: hover) and (pointer: fine) {
+  .pill-ink:hover:not(:disabled) { background: var(--violet-deep); }
+  .pill-lime:hover:not(:disabled) { background: var(--white); }
+  .pill-violet:hover:not(:disabled) { background: var(--violet-deep); }
+}
+
+/* ── Worker: the character that carries jobs ── */
+.worker { overflow: visible; }
+.worker .leg { transform-box: fill-box; transform-origin: 50% 0; }
+.worker .body-group { transform-box: fill-box; transform-origin: 50% 50%; }
+.worker.is-running .leg-a { animation: w-leg 0.34s linear infinite alternate; }
+.worker.is-running .leg-b { animation: w-leg 0.34s linear infinite alternate-reverse; }
+.worker.is-running .body-group { animation: w-bob 0.17s ease-in-out infinite alternate; }
+.worker .pupil { transition: transform 120ms var(--ease-out); }
+.worker .lids { transform-box: fill-box; transform-origin: 50% 0; transform: scaleY(0); transition: transform 180ms var(--ease-out); }
+.worker.is-shy .lids { transform: scaleY(1); }
+.worker.is-dead .body-group { transform: translateY(12px) rotate(90deg); }
+.worker .body-group { transition: transform 260ms var(--ease-out); }
+@keyframes w-leg { from { transform: rotate(38deg); } to { transform: rotate(-38deg); } }
+@keyframes w-bob { from { transform: translateY(0) rotate(3deg); } to { transform: translateY(-3px) rotate(3deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .worker.is-running .leg-a, .worker.is-running .leg-b, .worker.is-running .body-group { animation: none; }
+}

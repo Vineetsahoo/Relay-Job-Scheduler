@@ -1,128 +1,67 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import { Worker } from '../api/types';
-import { SignalDot, relativeTime } from '../components/StatusUI';
+import { Worker as WorkerRow } from '../api/types';
+import { usePoll } from '../app/base';
+import { Empty, PageHead, Waiting } from '../app/Layout';
+import { relativeTime } from '../components/StatusUI';
+import { Worker } from '../ui/Worker';
+import { Meter } from './Overview';
 
-/** Mini SVG sparkline from heartbeat data */
-function Sparkline({ workerId }: { workerId: string }) {
+const stateOf = (w: WorkerRow) =>
+  w.status === 'offline' ? 'Offline' : w.is_stale ? 'Not answering' : w.status === 'draining' ? 'Draining' : 'Online';
+
+/** Jobs held at each recent heartbeat. */
+function Pulse({ id }: { id: string }) {
   const [points, setPoints] = useState<number[]>([]);
-
   useEffect(() => {
-    api.get(`/api/workers/${workerId}/heartbeats`).then((res) => {
-      setPoints(res.data.map((h: any) => h.active_jobs as number));
-    }).catch(() => {});
-  }, [workerId]);
-
-  if (points.length < 2) return <span className="text-secondary" style={{ fontSize: 11 }}>—</span>;
-
-  const W = 64, H = 24;
+    let live = true;
+    api.get(`/api/workers/${id}/heartbeats`)
+      .then((r) => { if (live) setPoints(r.data.map((h: { active_jobs: number }) => h.active_jobs)); })
+      .catch(() => undefined);
+    return () => { live = false; };
+  }, [id]);
+  if (points.length < 2) return <div className="pulse" />;
   const max = Math.max(...points, 1);
-  const coords = points.map((v, i) => {
-    const x = (i / (points.length - 1)) * W;
-    const y = H - (v / max) * H;
-    return `${x},${y}`;
-  }).join(' ');
-
+  const line = points.map((v, i) => `${((i / (points.length - 1)) * 100).toFixed(2)},${(29 - (v / max) * 26).toFixed(2)}`).join(' ');
   return (
-    <svg width={W} height={H} style={{ display: 'block' }}>
-      <polyline points={coords} fill="none" stroke="var(--accent)" strokeWidth={1.5} />
+    <svg className="pulse" viewBox="0 0 100 30" preserveAspectRatio="none" aria-hidden="true">
+      <polyline points={line} fill="none" stroke="currentColor" strokeWidth="2.5" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
     </svg>
   );
 }
 
 export function WorkersPage() {
-  const [workers, setWorkers] = useState<Worker[]>([]);
-
-  async function load() {
-    const res = await api.get('/api/workers');
-    setWorkers(res.data);
-  }
-
-  useEffect(() => {
-    load();
-    const interval = setInterval(load, 4000);
-    return () => clearInterval(interval);
-  }, []);
-
-  function tone(w: Worker): 'success' | 'danger' | 'neutral' | 'accent' {
-    if (w.status === 'offline') return 'neutral';
-    if (w.is_stale) return 'danger';
-    if (w.status === 'draining') return 'accent';
-    return 'success';
-  }
+  const { data, error, reload } = usePoll<{ data: WorkerRow[] }>(() => api.get('/api/workers'), 4000, []);
+  if (!data) return <Waiting error={error} retry={reload} />;
+  const workers = data.data;
+  const online = workers.filter((w) => stateOf(w) === 'Online').length;
 
   return (
-    <div className="fade-in">
-      <div className="topbar">
-        <div>
-          <div className="page-greeting">Monitor your compute layer</div>
-          <h1 className="page-title">Workers</h1>
-          <div className="page-subtitle">All worker processes that have ever registered, across every project</div>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <div style={{
-            display: 'flex', alignItems: 'center', gap: 6,
-            padding: '6px 12px', borderRadius: 'var(--radius-pill)',
-            background: 'var(--success-dim)', border: '1px solid rgba(34,211,165,0.2)',
-          }}>
-            <span className="dot dot-success" style={{ margin: 0 }}/>
-            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--success)' }}>
-              {workers.filter(w => w.status !== 'offline' && !w.is_stale).length} online
-            </span>
-          </div>
-        </div>
-      </div>
-
+    <>
+      <PageHead title="Workers" sub={`${online} online of ${workers.length}. Shared by every project.`} />
       {workers.length === 0 ? (
-        <div className="empty-state">
-          No workers have registered yet. Start one with <code className="mono">npm run worker</code> in the server directory.
-        </div>
+        <Empty title="No workers yet" text={<>Start one with <code>npm run worker</code> in the server folder, or raise <code>WORKER_REPLICAS</code> in Docker Compose.</>} />
       ) : (
-        <div className="panel" style={{ padding: 0, overflow: 'hidden' }}>
-          <table>
-            <thead>
-              <tr>
-                <th>Worker</th>
-                <th>Status</th>
-                <th>Host</th>
-                <th>Load</th>
-                <th>Activity</th>
-                <th>Started</th>
-                <th>Last heartbeat</th>
-              </tr>
-            </thead>
-            <tbody>
-              {workers.map((w) => (
-                <tr key={w.id}>
-                  <td className="mono" style={{ fontWeight: 600 }}>{w.name}</td>
-                  <td>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <SignalDot tone={tone(w)} />
-                      <span style={{ fontSize: 13, fontWeight: 500 }}>
-                        {w.status === 'offline' ? 'Offline' : w.is_stale ? 'Unresponsive' : w.status === 'draining' ? 'Draining' : 'Online'}
-                      </span>
-                    </div>
-                  </td>
-                  <td className="text-secondary mono" style={{ fontSize: 12.5 }}>{w.hostname}</td>
-                  <td>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <span className="mono" style={{ fontWeight: 600 }}>{w.active_job_count}/{w.concurrency}</span>
-                      <div style={{ flex: 1, maxWidth: 50 }}>
-                        <div className="progress-track">
-                          <div className="progress-fill" style={{ width: `${(w.active_job_count / Math.max(w.concurrency, 1)) * 100}%` }}/>
-                        </div>
-                      </div>
-                    </div>
-                  </td>
-                  <td><Sparkline workerId={w.id} /></td>
-                  <td className="text-secondary">{relativeTime(w.started_at)}</td>
-                  <td className="text-secondary">{relativeTime(w.last_heartbeat_at)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <ul className="crew">
+          {workers.map((w) => {
+            const state = stateOf(w);
+            const up = state === 'Online' || state === 'Draining';
+            return (
+              <li key={w.id} className={`crew-card is-${state === 'Online' ? 'online' : state === 'Draining' ? 'draining' : 'down'}`}>
+                <div className="crew-top">
+                  <Worker size={76} color={state === 'Online' ? 'var(--violet)' : 'var(--white)'} edge={state === 'Online' ? 'var(--white)' : 'var(--ink)'} mood={up ? 'idle' : 'dead'} baton={up && w.active_job_count > 0} look={{ x: 0.5, y: 0.2 }} />
+                  <span className={`badge ${state === 'Online' ? 'badge-completed' : state === 'Draining' ? 'badge-queued' : 'badge-dead_letter'}`}>{state}</span>
+                </div>
+                <h2>{w.name}</h2>
+                <p className="mono">{w.hostname}</p>
+                <Pulse id={w.id} />
+                <Meter value={w.active_job_count} max={w.concurrency} />
+                <p>{w.active_job_count} of {w.concurrency} jobs. Heartbeat {relativeTime(w.last_heartbeat_at)}, started {relativeTime(w.started_at)}.</p>
+              </li>
+            );
+          })}
+        </ul>
       )}
-    </div>
+    </>
   );
 }

@@ -1,0 +1,50 @@
+.auth { min-height: 100vh; min-height: 100svh; display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); background: var(--white); }
+.auth-side { background: var(--violet); color: var(--white); margin: 10px 0 10px 10px; border-radius: 34px; padding: 38px 0 0 clamp(24px, 3.6vw, 60px); display: flex; flex-direction: column; overflow: hidden; position: sticky; top: 10px; height: calc(100vh - 20px); height: calc(100svh - 20px); --logo-a: #fff; }
+.auth-logo { width: max-content; }
+.auth-shout { font-family: var(--display); text-transform: uppercase; font-size: clamp(3.4rem, 8.6vw, 9.4rem); line-height: 0.96; margin: auto 0; }
+.auth-shout span { display: block; color: var(--lime); }
+.auth-crew { display: flex; gap: clamp(6px, 1.6vw, 28px); margin-bottom: -3px; }
+.auth-crew .worker { width: clamp(84px, 11.5vw, 170px); height: auto; }
+
+.auth-main { display: grid; place-items: center; padding: 40px 24px; }
+.auth-main form { width: min(400px, 100%); }
+.auth-main h1 { font-family: var(--display); font-weight: 400; text-transform: uppercase; font-size: clamp(2.6rem, 4vw, 3.6rem); line-height: 1; margin-bottom: 26px; }
+.auth-field label { display: block; font-weight: 650; margin-bottom: 7px; }
+.auth-input { position: relative; }
+.auth-input input { width: 100%; height: 54px; padding: 0 18px; border: 2px solid var(--ink); border-radius: 18px; background: var(--white); font-size: 1rem; transition: box-shadow 160ms ease, border-color 160ms ease; }
+.auth-input input:focus-visible { outline: none; border-color: var(--violet); box-shadow: 0 0 0 4px #d9c6fb; }
+.auth-input input[name='password'] { padding-right: 60px; }
+.has-error input { border-color: var(--red); }
+.auth-eye { position: absolute; right: 5px; top: 5px; width: 44px; height: 44px; display: grid; place-items: center; border-radius: 14px; }
+.auth-note { min-height: 30px; padding: 4px 2px 6px; font-size: 0.88rem; color: var(--mute); display: flex; align-items: center; gap: 10px; }
+.auth-err { color: var(--red-ink); font-weight: 600; }
+.auth-meter { display: inline-flex; gap: 4px; flex: none; }
+.auth-meter i { width: 22px; height: 7px; border-radius: 99px; background: var(--line); transition: background-color 200ms ease; }
+.auth-meter.is-1 i:nth-child(-n + 1) { background: var(--red); }
+.auth-meter.is-2 i:nth-child(-n + 2) { background: var(--violet); }
+.auth-meter.is-3 i { background: #6d9a00; }
+.auth-alert { background: var(--red-soft); color: var(--red-ink); font-weight: 600; padding: 12px 16px; border-radius: 16px; margin-bottom: 12px; }
+.auth-submit { width: 100%; min-height: 54px; margin-top: 8px; }
+.auth-swap { margin-top: 20px; }
+.auth-swap a { font-weight: 700; color: var(--violet-deep); text-decoration: underline; text-underline-offset: 4px; }
+.auth-seed { margin-top: 10px; width: 100%; min-height: 44px; font-size: 0.88rem; color: var(--mute); text-decoration: underline; text-underline-offset: 4px; }
+.auth-forgot { margin-top: 10px; }
+.auth-forgot summary { cursor: pointer; width: max-content; padding: 6px 0; }
+.auth-forgot pre { margin-top: 10px; padding: 14px 16px; border-radius: 16px; background: var(--ink); color: var(--lime); font-size: 0.8rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.auth-closed { background: var(--paper); border-radius: 22px; padding: 20px; display: grid; gap: 10px; margin-bottom: 8px; }
+.auth-closed code { overflow-wrap: anywhere; }
+
+/* The baton moves along as answers check out. */
+.auth-track { position: relative; display: flex; gap: 5px; margin: 0 22px 30px; height: 10px; }
+.auth-track i { flex: 1; border-radius: 99px; background: var(--line); transition: background-color 300ms ease; }
+.auth-track i.is-done { background: var(--violet); }
+.auth-track b { position: absolute; top: -7px; width: 48px; height: 24px; margin-left: -24px; border: 4px solid var(--ink); border-radius: 99px; background: linear-gradient(90deg, var(--lime) 36%, var(--ink) 36% 48%, var(--lime) 48%); transition: left 520ms var(--ease-out); }
+
+@media (max-width: 860px) {
+  .auth { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+  .auth-side { position: static; height: auto; margin: 10px 10px 0; border-radius: 26px; padding: 20px 0 0 22px; }
+  .auth-shout { font-size: 13.5vw; margin: 20px 0 14px; }
+  .auth-crew .worker { width: 74px; }
+  .auth-main { place-items: start center; padding-top: 30px; }
+}
+@media (prefers-reduced-motion: reduce) { .auth-track b { transition: none; } }

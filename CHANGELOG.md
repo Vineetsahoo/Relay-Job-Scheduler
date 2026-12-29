@@ -1,5 +1,34 @@
 # Changelog
 
+## 2.1.0
+
+A new website, a redesigned dashboard, and sign-in rebuilt on server-side sessions.
+
+### Before you upgrade
+
+- **Run `npm run migrate`.** The schema is now version 5, which adds the `sessions` indexes. Docker Compose does it for you.
+- **Everyone signs in again once.** Tokens from 2.0 do not name a session and are refused.
+- **The dashboard moved from `/` to `/app`.** Old addresses such as `/queues` redirect. `/login` is now `/sign-in`.
+- Scripts that use a Bearer token from `/api/auth/login` keep working.
+
+### Added
+
+- The website at `/`, with How it works, Features, Proof, Quickstart and Docs pages. See [docs/website.md](docs/website.md).
+- A sample dashboard at `/demo` that runs in the browser with made-up jobs and no account.
+- Sessions in an `HttpOnly` cookie, with a list of signed-in devices, sign-out of other devices, and password change in Settings.
+- `npm run reset-password` for a forgotten password.
+- Endpoints: `/api/auth/config`, `/me`, `/logout`, `/logout-others`, `/sessions`, `/password`, and `/api/dashboard/recent`.
+- A command palette in the dashboard (Ctrl K or ⌘ K).
+- `CONTRIBUTING.md`, `LICENSE.md` and unit tests for the client.
+
+### Fixed
+
+- The overview showed payroll wording and controls that did nothing. It now shows only real numbers.
+- Charts skipped hours in which nothing finished, so the time axis was wrong.
+- Paging through a queue's jobs jumped back to page 1 on the next refresh.
+- Page errors, such as a member opening Workers, left the screen empty. They now say what went wrong.
+- Emails were case-sensitive at sign-in, and passwords longer than bcrypt reads were cut short without a word.
+
 ## 2.0.0
 
 Relay is now a self-hosted HTTP job and cron scheduler with tested at-least-once delivery. This release fixes twelve bugs in the first version, adds signed HTTP delivery and a public API, and makes the system survive workers being killed.
